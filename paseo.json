@@ -1,0 +1,13 @@
+{
+  "worktree": {
+    "setup": [
+      "npm.cmd install --no-audit --no-fund"
+    ]
+  },
+  "scripts": {
+    "dsh-web": {
+      "type": "service",
+      "command": "npx.cmd @deepseek-ai/dsh@0.2.2-rc.5 web --no-open"
+    }
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "name": "rigd",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Plugin-based AI Agent harness & workflow suite (SketchUp + D5 Lite vertical agent & internal R&D workflow), built on DeepSeek Harness (dsh).",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Luoshetiange30/Rigd.git"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "dsh:web": "npx.cmd @deepseek-ai/dsh@0.2.2-rc.5 web --no-open",
+    "dsh:version": "npx.cmd @deepseek-ai/dsh@0.2.2-rc.5 --version"
+  }
+}
