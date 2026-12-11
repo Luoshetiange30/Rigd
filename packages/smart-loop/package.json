@@ -1,0 +1,16 @@
+{
+  "name": "@rigd/smart-loop",
+  "version": "0.1.0",
+  "type": "module",
+  "exports": { "types": "./dist/src/index.d.ts", "default": "./dist/src/index.js" },
+  "engines": { "node": ">=24" },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "tsc",
+    "test": "npm.cmd run build && node --test dist/test/*.test.js",
+    "demo:barrier": "node dist/src/demo.js --exp barrier",
+    "demo:circuit-breaker": "node dist/src/demo.js --exp circuit-breaker",
+    "demo:live": "node dist/src/demo.js --live"
+  },
+  "devDependencies": { "@types/node": "^24.0.0", "typescript": "^5.9.3" }
+}
