@@ -28,12 +28,11 @@
 
 ```text
 Rigd/
-├── AGENTS.md                  # Paseo 双 Agent 协作协议（agy 架构/审查 + codex 编码）
+├── AGENTS.md                  # AI Coding Agent 项目级开发规范与验证约束
 ├── paseo.json                 # Paseo Workspace scripts 与 worktree setup 配置
 ├── docs/
 │   ├── ARCHITECTURE.md        # 系统架构与核心模块设计
-│   ├── ROADMAP.md             # 版本规划与里程碑
-│   └── PASEO_WORKFLOW.md      # Paseo agy + codex 工程协作指南
+│   └── ROADMAP.md             # 版本规划与里程碑
 ├── packages/
 │   ├── smart-loop/            # 增强 Agent Loop、上下文压缩、多模型路由与延迟追踪
 │   ├── sketchup-bridge/       # SketchUp Ruby 插件 + MCP Bridge（含 Undo 事务保护）

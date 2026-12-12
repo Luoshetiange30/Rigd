@@ -75,4 +75,4 @@ flowchart TB
 - **Worktree 隔离**：每个并行开发任务在独立 Git Worktree 中运行，避免文件互相污染。
 - **结构化流转**：`Spec → Dev → QA（自动构建/单测）→ Review Gate`，以明确契约文件交接上下文。
 - **权限门禁（`tools/pre-execute` 钩子）**：破坏性删除、工作区外写入、远端推送等高危操作挂起等待人工审批。
-- **工程自举（Dogfooding）**：仓库本身使用 Paseo `agy + codex` 协作流进行持续迭代与验收。
+- **工程自举（Dogfooding）**：仓库本身遵循 [`AGENTS.md`](../AGENTS.md) 约束，结合 Git Worktree 隔离与自动化构建/单测门禁持续迭代验收。

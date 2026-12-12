@@ -1,25 +1,26 @@
 # AGENTS.md
 
-## Roles (Paseo: `agy` + `codex`)
-- **Architect / Reviewer (`antigravity` / `agy`)**: Research, architecture, specs, task breakdown, delegation, diff/test review. Avoid writing large implementation code directly.
-- **Coder (`codex`)**: Implementation, unit tests, refactoring, and build/lint fixes within the assigned spec and scope. Flag spec ambiguities before making architectural changes.
+Project instructions for coding agents working in `Rigd`.
 
-## Paseo Provider Defaults
-- Architect: `antigravity/gemini-4-neon` (`plan`/`default`, thinking `high`)
-- Standard coding: `codex/gpt-6.2-sol` (`auto`, thinking `low`/`medium`)
-- Complex plugins/refactors: `codex/gpt-6.2-astra` (`auto-review`, thinking `medium`/`high`)
-- Vision / Computer Use: `codex/gpt-6.1-terra` (`auto`, thinking `medium`)
+## Repository Layout
+- `packages/smart-loop`: Core agent loop, tool pipeline, multi-provider router, context management, and JSONL tracer.
+- `packages/sketchup-bridge`: SketchUp Ruby plugin and MCP bridge (Undo-safe transactions).
+- `packages/d5lite-dsl`: D5 Lite CLI/DSL integration, validation, and VLM self-check loop.
+- `packages/computer-use`: GUI fallback channel for desktop control.
+- `packages/dev-workflow`: Git-worktree multi-step engineering workflow and approval gates.
+- `skills/`: On-demand domain skills (DSL specs, modeling conventions).
+- `evals/`: Automated evaluation suites and latency/cost benchmarks.
+- `docs/`: Architecture (`docs/ARCHITECTURE.md`) and roadmap (`docs/ROADMAP.md`).
 
-## Delegation Brief (`agy` -> `codex`)
-Include in each `create_agent` prompt:
-1. **Task**: One-line goal.
-2. **Scope**: Allowed vs untouched paths.
-3. **Spec**: Types, interfaces, constraints.
-4. **Verification**: Exact commands to pass.
-5. **Report**: Changed files, command results, remaining risks.
+## Verification Commands
+Run package checks before reporting completion (PowerShell on Windows uses `npm.cmd`):
+- `npm.cmd --workspace packages/smart-loop run typecheck`
+- `npm.cmd --workspace packages/smart-loop run test`
 
-## Conventions
-- **Public APIs only**: Use public plugin APIs, CLI, and DSL for SketchUp and D5 Lite; never commit proprietary code or secrets.
-- **Pinned `dsh`**: Keep `@deepseek-ai/dsh` pinned; validate upgrades on a separate branch.
+## Project Conventions
+- **Public APIs only**: Use public plugin APIs, CLI, and DSL for SketchUp and D5 Lite. Never commit proprietary code or secrets (keep API keys in gitignored `.env` files, never `.env.example`).
+- **Pinned `dsh`**: Keep `@deepseek-ai/dsh` pinned in `package.json`; validate upgrades on a separate branch.
+- **Observability**: Emit structured JSONL traces for loops, tool calls, routing, compaction, and evals. Keep transient live events separate from settled session events.
+- **Immutability & contracts**: Treat settled events and tool inputs/outputs as immutable JSON-safe data.
 - **AI-facing docs**: Write `AGENTS.md`, `skills/**`, and agent prompts in concise English.
-- **Observability**: Emit structured JSONL traces for loops, tool calls, routing, compaction, and evals.
+- **Scope & testing**: Stay within the requested scope, flag architectural ambiguities before making breaking interface changes, and add/update unit tests for behavioral changes.
