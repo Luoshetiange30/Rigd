@@ -1,28 +1,30 @@
 # Rigd
 
 > **Rig your local tools & R&D workflows with controllable AI Agents.**
-> 基于 **DeepSeek Harness (`dsh`)** 插件架构构建的本地 Agent 运行时增强与跨软件编排套件。
+> 基于 **DeepSeek Harness (`dsh`)** 与 **LangGraph.js** 构建的本地 Agent 运行时增强、研发知识 RAG 与跨软件编排套件。
 
 ## 核心场景
 
-`Rigd` 通过**统一、透明、可观测的 Agent 控制面底座**，提供两类端到端桌面与工程工作流能力：
+`Rigd` 通过**微观可控执行底座（`smart-loop`）+ 宏观状态图编排（`LangGraph.js`）**，提供两类端到端桌面与工程工作流能力：
 
 1. **3D 创作跨软件工作流（SketchUp + D5 Lite）**
    - **SketchUp 侧**：通过本地 MCP Bridge、受控 Ruby 脚本与 Undo 事务栈完成场景查询与几何建模。
    - **D5 Lite 侧**：通过公开 **CLI + 声明式 DSL**（按需加载 DSL Skill + CLI 校验自愈闭环）完成光照、环境、相机与渲染参数调控。
    - **视觉与混合控制闭环**：结合 VLM 视口截屏自检迭代，以及 **CLI/DSL 优先 + Computer Use（GUI 键鼠）兜底** 的 Hybrid 桌面操控架构。
-2. **内部研发 AI 工作流**
-   - 基于 Git Worktree 隔离的多角色协作流水线：`Spec → Dev → QA（构建/单测）→ Review Gate`。
-   - 支持高危操作权限门禁（Human-in-the-Loop）、运行中 `steer / interrupt` 干预、全链路轨迹回放与量化评测。
+2. **内部研发 AI 工作流（LangGraph.js + 混合检索 RAG）**
+   - **研发知识 RAG（`packages/knowledge-rag`）**：面向内部架构文档、ADR 规范与代码文档，提供结构感知分块、BM25 + Vector + RRF 混合检索、SQLite 增量索引与引用溯源（支持入口预检索与 Agentic RAG 工具调用）。
+   - **状态图编排（`packages/dev-workflow`）**：基于 `LangGraph.js` `StateGraph` 与 Git Worktree 隔离编排 `Retrieve → Spec → Dev → QA（构建/单测）→ 条件回环修复 → Human Review Gate`，支持 SQLite Checkpointer 断点续传、Time-Travel 回滚与 `interrupt()` 人工审批门禁。
 
 ## 技术特性
 
-- **可观测 Agent Loop**：基于 `dsh` 插件体系增强循环控制（步数/预算限制、运行中纠偏、错误自愈与熔断）。
+- **双层编排架构**：微观单 Agent 热路径采用手写可观测 Loop（步数/预算、运行中 `steer / interrupt`、错误自愈与熔断），宏观多阶段审批流采用 `LangGraph.js` 状态图与持久化 Checkpointer。
+- **插件化扩展与安全治理**：内置统一插件框架（生命周期钩子 + `dsh`/Cordis 桥接）、渐进式按需加载 **Skill** 体系、上下文与权限隔离的 **Subagent** 委派，以及路径/命令守卫 + Worktree/Undo 事务的**分层沙箱（Sandbox）**。
 - **多模型接入与路由**：统一多 Provider 适配、Fast/Strong 分级路由与 Fallback 熔断降级。
 - **上下文工程与压缩**：Tool Result 溢出落盘（Spill）、结构化 Compaction 摘要压缩、KV Cache / Prompt Cache 前缀保护。
+- **生产级研发 RAG**：结构化文档/代码分块、BM25 + Dense 混合检索与 RRF 融合、SHA-256 增量索引、Rerank 与精确行号引用。
 - **多范式工具接入**：同时支持原子工具、受控脚本（SketchUp Ruby）、声明式 CLI/DSL（D5 Lite）与 Computer Use。
 - **延迟与成本优化**：并行 Tool Call、DSL 批量变更、本地前置校验与视觉分辨率分层。
-- **可观测性与 Benchmark**：全链路 JSONL Trajectory 追踪与自动化回归评测套件。
+- **可观测性与 Benchmark**：全链路 JSONL Trajectory 追踪、RAG 检索消融评测与端到端自动化回归套件。
 
 ## 目录结构
 
@@ -34,13 +36,14 @@ Rigd/
 │   ├── ARCHITECTURE.md        # 系统架构与核心模块设计
 │   └── ROADMAP.md             # 版本规划与里程碑
 ├── packages/
-│   ├── smart-loop/            # 增强 Agent Loop、上下文压缩、多模型路由与延迟追踪
+│   ├── smart-loop/            # 微观增强 Agent Loop、上下文压缩、多模型路由与延迟追踪
 │   ├── sketchup-bridge/       # SketchUp Ruby 插件 + MCP Bridge（含 Undo 事务保护）
 │   ├── d5lite-dsl/            # D5 Lite CLI/DSL 封装、自愈校验与 VLM 视觉自检
 │   ├── computer-use/          # GUI 截屏定位 + 键鼠兜底操控通道
-│   └── dev-workflow/          # 研发流水线编排（Worktree + 权限门禁 + QA 闭环）
+│   ├── knowledge-rag/         # 研发资料与代码文档混合检索 RAG（BM25+Vector+RRF+增量索引）
+│   └── dev-workflow/          # 基于 LangGraph.js 的研发流水线编排（Worktree + Checkpointer + Review Gate）
 ├── skills/                    # 渐进式按需加载的领域 Skill（DSL 规范、建模规范等）
-└── evals/                     # 自动化评测集与性能 Benchmark
+└── evals/                     # 自动化评测集、RAG 消融实验与性能 Benchmark
 ```
 
 ## 快速开始
