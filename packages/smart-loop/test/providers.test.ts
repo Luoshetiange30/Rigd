@@ -1,10 +1,52 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { SmartAgentLoop, ToolPipeline, createReadSpillTool } from "../src/index.js";
 import { setTimeout } from "node:timers/promises";
 import { AnthropicProvider, MockProvider, OpenAICompatProvider, ProviderError, ProviderRouter,
   type ProviderRequest, type StreamChunk } from "../src/index.js";
 
 const request = (): ProviderRequest => ({ messages: [], tools: [], signal: new AbortController().signal });
+
+test("stable system and sorted tool prefixes reach each model step and both HTTP adapters", async () => {
+  const requests: ProviderRequest[] = [];
+  const provider = new MockProvider("mock", (req, i) => {
+    requests.push(req);
+    return i ? { chunks: [{ type: "text", text: "ok" }] }
+      : { chunks: [{ type: "tool-call", call: { id: "1", name: "missing", args: {} } }] };
+  });
+  const tools = ["z", "a", "B"].map(name => ({ ...createReadSpillTool("."), name }));
+  const pipeline = new ToolPipeline({ tools });
+  const loop = new SmartAgentLoop({ pipeline, systemPrompt: " stable ", router: new ProviderRouter({ fast: [provider] }) });
+  await loop.run("question");
+  assert.equal(requests.length, 2);
+  for (const req of requests) {
+    assert.equal(req.systemPrompt, " stable ");
+    assert.deepEqual(req.tools.map(tool => tool.name), ["B", "a", "z"]);
+  }
+  assert.deepEqual(pipeline.definitions, new ToolPipeline({ tools: tools.reverse() }).definitions);
+  const options = { id: "fixture", baseUrl: "https://fixture.invalid", apiKey: "fixture", model: "fixture" };
+  const openai = new OpenAICompatProvider({ ...options, fetch: async (_, init) => {
+    const body = JSON.parse(String(init?.body));
+    assert.deepEqual(body.messages[0], { role: "system", content: " stable " });
+    assert.equal(body.messages[1].role, "user");
+    return sse("[DONE]");
+  } });
+  await new ProviderRouter({ fast: [openai] }).complete("fast", requests[1]);
+  for (const promptCache of [undefined, false]) {
+    const anthropic = new AnthropicProvider({ ...options, promptCache, fetch: async (_, init) => {
+      const body = JSON.parse(String(init?.body));
+      const marker = promptCache === false ? undefined : { type: "ephemeral" };
+      assert.equal(body.system[0].text, " stable ");
+      assert.deepEqual(body.system[0].cache_control, marker);
+      assert.deepEqual(body.tools.map((tool: Record<string, unknown>) => tool.cache_control), [undefined, undefined, marker]);
+      assert.equal(body.messages[0].content[0].cache_control, undefined);
+      assert.equal(body.messages.at(-1).content.at(-1).type, "tool_result");
+      assert.deepEqual(body.messages.at(-1).content.at(-1).cache_control, marker);
+      return sse({ type: "message_stop" });
+    } });
+    await new ProviderRouter({ fast: [anthropic] }).complete("fast", requests[1]);
+  }
+});
 function sse(...frames: unknown[]): Response {
   const encoder = new TextEncoder();
   const serialized = ": heartbeat\r\n\r\n" + frames.map(frame =>

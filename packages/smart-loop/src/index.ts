@@ -1,4 +1,7 @@
 export * from "./types.js";
+export * from "./spill.js";
+export * from "./compaction.js";
+export * from "./resume.js";
 export * from "./waterfall.js";
 export * from "./tool-pipeline.js";
 export * from "./loop.js";

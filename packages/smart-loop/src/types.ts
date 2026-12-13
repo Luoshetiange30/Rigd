@@ -42,8 +42,13 @@ export type HistoryMessage =
   | { role: "tool"; result: ToolResult };
 
 export type SessionEvent = { sessionId: string; turnId: number; at: number } & (
+  | { type: "session/seed"; messages: DeepReadonly<HistoryMessage[]> }
+  | { type: "session/recovered"; reason: "truncated_tail" }
   | { type: "turn/start" }
   | { type: "step/start"; step: number }
+  | { type: "context/compacted"; step: number; strategy: "observation_masking" | "llm_summary";
+      fallback: boolean; beforeTokens: number; afterTokens: number; compactedCount: number; keptCount: number;
+      summary?: string; maskedToolCallIds?: string[]; maskedIndices?: number[] }
   | { type: "user/message"; text: string; source: "prompt" | "steer" | "queue" | "reflection" }
   | { type: "assistant/message"; step: number; text: string; reasoning?: string; calls: ToolCall[]; usage: UsageMetrics; provider: string; fallbacks: FallbackRecord[] }
   | { type: "assistant/attempt"; step: number; provider: string; error: string; aborted: boolean; usage: UsageMetrics; fallback?: FallbackRecord }

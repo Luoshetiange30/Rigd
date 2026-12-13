@@ -1,5 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { abortable } from "./abort.js";
+import { COMPACTION_SYSTEM_PROMPT, ContextCompactor, type CompactionOptions, type UsageAnchor } from "./compaction.js";
+import { applySessionEvent, loadTraceEvents, replaySessionEvents, unresolvedCalls } from "./resume.js";
 import { deepFreeze, errorMessage, type AgentLiveEvent, type HistoryMessage, type SessionEvent,
   type DeepReadonly, type StopReason, type ToolResult, type TurnSummary } from "./types.js";
 import { type ToolPipeline } from "./tool-pipeline.js";
@@ -13,6 +15,10 @@ export interface SmartAgentLoopOptions {
   router: ProviderRouter;
   pipeline: ToolPipeline;
   sessionId?: string;
+  systemPrompt?: string;
+  compaction?: CompactionOptions;
+  initialMessages?: DeepReadonly<HistoryMessage[]>;
+  initialTurnId?: number;
   tier?: ProviderTier;
   maxSteps?: number;
   maxTotalTokens?: number;
@@ -31,7 +37,10 @@ function signature(result: Extract<ToolResult, { ok: false }>): string {
 
 export class SmartAgentLoop {
   readonly sessionId: string;
-  private readonly messages: DeepReadonly<HistoryMessage>[] = [];
+  private messages: DeepReadonly<HistoryMessage>[];
+  private readonly systemPrompt?: string;
+  private readonly compactor?: ContextCompactor;
+  private anchor?: UsageAnchor;
   private readonly steering: string[] = [];
   private readonly queued: string[] = [];
   private readonly maxSteps: number;
@@ -39,10 +48,41 @@ export class SmartAgentLoop {
   private running = false;
   private acceptingSteer = false;
   private controller?: AbortController;
-  private turnId = 0;
+  private turnId: number;
+  private seedPending: boolean;
+  private recoveryStep?: number;
+
+  static async fromTrace(tracePath: string, options: Omit<SmartAgentLoopOptions, "initialMessages" | "initialTurnId">) {
+    const events = await loadTraceEvents(tracePath);
+    const { messages, lastTurnId, sessionId } = replaySessionEvents(events);
+    const loop = new SmartAgentLoop({ ...options, sessionId: options.sessionId ?? sessionId,
+      initialMessages: messages, initialTurnId: lastTurnId });
+    loop.seedPending = false;
+    loop.recoveryStep = events.findLast(event => event.type === "assistant/message")?.step ?? 1;
+    // Count only appended observations and prompts since the last main-model snapshot.
+    if (loop.compactor) {
+      let count = messages.length;
+      for (let i = events.length - 1; i >= 0; i--) {
+        const event = events[i];
+        if (event.type === "context/compacted") break;
+        if (event.type === "assistant/message") {
+          loop.recordUsage(event.usage, count);
+          break;
+        }
+        if (event.type === "user/message" || event.type === "tool/result") count--;
+      }
+    }
+    return loop;
+  }
 
   constructor(private readonly options: SmartAgentLoopOptions) {
     this.sessionId = options.sessionId ?? randomUUID();
+    this.systemPrompt = options.systemPrompt;
+    this.turnId = options.initialTurnId ?? 0;
+    if (!Number.isSafeInteger(this.turnId) || this.turnId < 0) throw new RangeError("Invalid initialTurnId");
+    this.messages = (options.initialMessages ?? []).map(message => deepFreeze(structuredClone(message)));
+    this.seedPending = this.messages.length > 0;
+    if (options.compaction) this.compactor = new ContextCompactor(options.compaction);
     this.maxSteps = options.maxSteps ?? 12;
     this.maxTotalTokens = options.maxTotalTokens ?? Infinity;
     if (!Number.isSafeInteger(this.maxSteps) || this.maxSteps < 1) throw new RangeError("Invalid maxSteps");
@@ -72,6 +112,20 @@ export class SmartAgentLoop {
     if (this.running) throw new Error("A turn is already running; use steer, queue, or interrupt");
     this.running = true;
     try {
+      if (this.seedPending) {
+        await this.settle({ type: "session/seed", messages: this.history });
+        this.seedPending = false;
+      }
+      if (this.recoveryStep !== undefined) {
+        const error = "Session interrupted before tool result was recorded";
+        for (const call of unresolvedCalls(this.messages)) {
+          await this.settle({ type: "tool/result", step: this.recoveryStep, result: {
+            call, startedAt: Date.now(), latencyMs: 0, ok: false, errorCode: "interrupted", error,
+            content: [{ type: "text", text: error }],
+          } });
+        }
+        this.recoveryStep = undefined;
+      }
       const summaries = [await this.turn(prompt, "prompt")];
       while (this.queued.length) summaries.push(await this.turn(this.queued.shift()!, "queue"));
       return summaries;
@@ -91,14 +145,17 @@ export class SmartAgentLoop {
     }
   }
 
+  private recordUsage(usage: UsageMetrics, messageCount: number): void {
+    const tokens = usage.inputTokens + usage.outputTokens;
+    this.anchor = tokens > 0 ? { tokens, messageCount } : undefined;
+  }
+
   private async settle(payload: Payload<SessionEvent>): Promise<void> {
     const event = deepFreeze({ ...payload, at: Date.now(), sessionId: this.sessionId, turnId: this.turnId });
     await this.options.onSessionEvent?.(event);
-    if (event.type === "user/message") this.messages.push(Object.freeze({ role: "user", text: event.text }));
-    if (event.type === "assistant/message") this.messages.push(Object.freeze({
-      role: "assistant", text: event.text, reasoning: event.reasoning, calls: event.calls,
-    }));
-    if (event.type === "tool/result") this.messages.push(Object.freeze({ role: "tool", result: event.result }));
+    this.messages = applySessionEvent(this.messages, event);
+    if (event.type === "context/compacted") this.anchor = undefined;
+    if (this.compactor && event.type === "assistant/message") this.recordUsage(event.usage, this.messages.length);
   }
 
   private async turn(prompt: string, source: UserSource): Promise<TurnSummary> {
@@ -149,10 +206,26 @@ export class SmartAgentLoop {
         await this.settle({ type: "step/start", step });
         summary.steps++;
         try {
+          if (this.compactor) {
+            const compacted = await this.compactor.plan(step, this.messages, this.systemPrompt, this.anchor, signal,
+              async (tier, transcript) => {
+                const result = await router.complete(tier, {
+                  systemPrompt: COMPACTION_SYSTEM_PROMPT, messages: [{ role: "user", text: transcript }], tools: [], signal,
+                }, { onError(attempt) { addUsage(attempt.usage); return atTokenLimit(); } });
+                addUsage(result.usage);
+                return result.text;
+              });
+            signal.throwIfAborted();
+            if (compacted) await this.settle(compacted);
+            if (atTokenLimit()) { summary.stopReason = "max_total_tokens"; break; }
+          }
           let model: ModelResponse;
           let observerFailure: { error: unknown } | undefined;
           try {
-            model = await router.complete(preStep.tier, { messages: this.history, tools: pipeline.definitions, signal }, {
+            model = await router.complete(preStep.tier, {
+              ...(this.systemPrompt !== undefined && { systemPrompt: this.systemPrompt }),
+              messages: this.history, tools: pipeline.definitions, signal,
+            }, {
               onChunk: (provider, chunk) => {
                 if (chunk.type !== "usage") ttft ??= performance.now() - started;
                 this.live({ type: "agent/assistant-stream", step, provider, chunk });
