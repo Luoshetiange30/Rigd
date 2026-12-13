@@ -18,7 +18,7 @@ interface MessageEvent {
 }
 
 export class AnthropicProvider implements ProviderAdapter {
-  constructor(private readonly options: HttpProviderOptions & { maxTokens?: number }) {}
+  constructor(private readonly options: HttpProviderOptions & { maxTokens?: number; promptCache?: boolean }) {}
   get id(): string { return this.options.id; }
 
   async *stream(request: ProviderRequest): AsyncGenerator<StreamChunk> {
@@ -40,8 +40,15 @@ export class AnthropicProvider implements ProviderAdapter {
         }
       }
     }
+    const cache = this.options.promptCache === false ? {} : { cache_control: { type: "ephemeral" } };
+    const lastBlock = messages.at(-1)?.content.at(-1);
+    if (lastBlock) Object.assign(lastBlock, cache);
+    const tools = request.tools.map(({ parameters, ...tool }, index) => ({
+      ...tool, input_schema: parameters, ...(index === request.tools.length - 1 && cache),
+    }));
     const body = { model, max_tokens: maxTokens, messages, stream: true,
-      ...(request.tools.length && { tools: request.tools.map(({ parameters, ...tool }) => ({ ...tool, input_schema: parameters })) }) };
+      ...(request.systemPrompt !== undefined && { system: [{ type: "text", text: request.systemPrompt, ...cache }] }),
+      ...(tools.length && { tools }) };
     const calls = new Map<number, { id: string; name: string; input: unknown; json: string }>();
     let done = false;
     let stopReason: string | undefined;

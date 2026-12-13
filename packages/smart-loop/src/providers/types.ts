@@ -19,6 +19,7 @@ export type StreamChunk =
   | { type: "usage"; usage: Partial<UsageMetrics> };
 
 export interface ProviderRequest {
+  systemPrompt?: string;
   messages: DeepReadonly<HistoryMessage[]>;
   tools: readonly { name: string; description: string; parameters: JsonSchema }[];
   signal: AbortSignal;

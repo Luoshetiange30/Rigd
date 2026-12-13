@@ -4,7 +4,8 @@ import { readFile } from "node:fs/promises";
 import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseEnv } from "node:util";
-import { AnthropicProvider, JsonlTracer, MockProvider, OpenAICompatProvider,
+import { AnthropicProvider, createReadSpillTool, JsonlTracer, loadTraceEvents, MockProvider, OpenAICompatProvider,
+  replaySessionEvents,
   ProviderRouter, SmartAgentLoop, ToolPipeline, type ProviderAdapter, type RegisteredTool,
   type SmartAgentLoopOptions, type ToolDefinition } from "./index.js";
 
@@ -38,7 +39,7 @@ function sampleTool(name: string, executionMode: "readonly" | "write",
 }
 
 function tracedLoop(label: string, options: SmartAgentLoopOptions) {
-  const tracer = new JsonlTracer(label + "-" + randomUUID(), repoRoot + ".rigd/traces");
+  const tracer = new JsonlTracer(options.sessionId ?? label + "-" + randomUUID(), repoRoot + ".rigd/traces");
   const loop = new SmartAgentLoop({ ...options, sessionId: tracer.sessionId, onSessionEvent: async event => {
     await tracer.append(event);
     await options.onSessionEvent?.(event);
@@ -111,6 +112,36 @@ async function circuitBreaker(): Promise<void> {
   for (const row of results) console.log("Trace (" + row.mode + "): " + row.trace);
 }
 
+async function compaction(): Promise<void> {
+  const sessionId = "compaction-" + randomUUID();
+  const directory = repoRoot + ".rigd/spills";
+  const report = Array.from({ length: 1000 }, (_, i) => "Observation " + (i + 1)).join("\n");
+  const pipeline = new ToolPipeline({ spill: { directory, sessionId, maxChars: 4096 },
+    tools: [sampleTool("report", "readonly", () => report), createReadSpillTool(directory)] });
+  const provider = new MockProvider("demo", (request, index) => {
+    if (!index) return { chunks: [{ type: "tool-call", call: { id: "report", name: "report", args: {} } }] };
+    const last = request.messages.at(-1);
+    assert.ok(last?.role === "tool" && last.result.ok);
+    if (index === 1) {
+      const { path } = last.result.presentationMeta?.spill as { path: string };
+      return { chunks: [{ type: "tool-call", call: { id: "read", name: "read_spill",
+        args: { path, startLine: 500, limitLines: 2 } } }, { type: "usage", usage: { inputTokens: 900 } }] };
+    }
+    assert.equal(last.result.content[0].text, "500: Observation 500\n501: Observation 501");
+    console.log(last.result.content[0].text);
+    return { chunks: [{ type: "text", text: "Verified two observations." }] };
+  });
+  const { loop, tracer } = tracedLoop("compaction", { sessionId, pipeline,
+    compaction: { contextWindow: 1200, keepRecentGroups: 1 }, router: new ProviderRouter({ fast: [provider] }) });
+  assert.equal((await loop.run("Read the middle of the report."))[0].stopReason, "completed");
+  const events = await loadTraceEvents(tracer.path);
+  const event = events.find(item => item.type === "context/compacted");
+  assert.ok(event && !event.fallback && event.maskedToolCallIds?.includes("report"));
+  assert.equal(JSON.stringify(replaySessionEvents(events).messages), JSON.stringify(loop.history));
+  console.log(event.strategy, event.beforeTokens, "->", event.afterTokens, "estimated tokens");
+  console.log("Verified JSONL replay:", tracer.path);
+}
+
 async function live(prompt: string): Promise<void> {
   await loadEnv();
   const env = process.env;
@@ -164,11 +195,12 @@ async function live(prompt: string): Promise<void> {
 const args = process.argv.slice(2);
 try {
   if (args[0] === "--exp" && args[1] === "barrier" && args.length === 2) await barrier();
+  else if (args[0] === "--exp" && args[1] === "compaction" && args.length === 2) await compaction();
   else if (args[0] === "--exp" && args[1] === "circuit-breaker" && args.length === 2) await circuitBreaker();
   else if (args[0] === "--live" && (args.length === 1 || (args.length === 3 && args[1] === "--prompt"))) {
     await live(args[2] ?? "Read the demo counter, increment it once, and report the new value.");
   } else {
-    console.error('Usage: demo --exp barrier|circuit-breaker or demo --live [--prompt "..."]');
+    console.error('Usage: demo --exp barrier|circuit-breaker|compaction or demo --live [--prompt "..."]');
     process.exitCode = 1;
   }
 } catch (error) {

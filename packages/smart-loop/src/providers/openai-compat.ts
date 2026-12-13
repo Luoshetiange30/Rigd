@@ -36,6 +36,7 @@ export class OpenAICompatProvider implements ProviderAdapter {
         })) }),
       };
     });
+    if (request.systemPrompt !== undefined) messages.unshift({ role: "system", content: request.systemPrompt });
     const body = { model, messages, stream: true, stream_options: { include_usage: true },
       ...(request.tools.length && { tools: request.tools.map(tool => ({ type: "function", function: tool })) }) };
     const calls = new Map<number, { id: string; name: string; args: string }>();

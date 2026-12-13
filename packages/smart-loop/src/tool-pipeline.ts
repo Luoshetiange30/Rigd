@@ -1,8 +1,10 @@
 import { abortable } from "./abort.js";
+import { attachSpillHandler, type SpillOptions } from "./spill.js";
 import { deepFreeze, errorMessage, type RegisteredTool, type ToolCall, type ToolResult } from "./types.js";
-import { MonotonicGuardRegistry, WaterfallBus, type CallContext } from "./waterfall.js";
+import { MonotonicGuardRegistry, WaterfallBus, type CallContext, type LoopHooks } from "./waterfall.js";
 
 export interface ToolPipelineOptions {
+  spill?: SpillOptions;
   tools: readonly RegisteredTool[];
   hooks?: WaterfallBus;
   guards?: MonotonicGuardRegistry;
@@ -21,6 +23,12 @@ export class ToolPipeline {
   private readonly timeout: number;
   readonly hooks: WaterfallBus;
   readonly guards: MonotonicGuardRegistry;
+  private readonly presentationHandlers = new Set<(context: LoopHooks["tools/post-execute"]) => Promise<void>>();
+
+  onPresentation(handler: (context: LoopHooks["tools/post-execute"]) => Promise<void>): () => void {
+    this.presentationHandlers.add(handler);
+    return () => { this.presentationHandlers.delete(handler); };
+  }
 
   constructor(private readonly options: ToolPipelineOptions) {
     this.hooks = options.hooks ?? new WaterfallBus();
@@ -35,10 +43,12 @@ export class ToolPipeline {
       if (this.tools.has(tool.name)) throw new Error("Duplicate tool: " + tool.name);
       this.tools.set(tool.name, Object.freeze({ ...tool, output: Object.freeze({ ...tool.output }) }));
     }
+    if (options.spill) attachSpillHandler(this, options.spill);
   }
 
   get definitions() {
-    return [...this.tools.values()].map(({ name, description, parameters }) => ({ name, description, parameters }));
+    return [...this.tools.values()].map(({ name, description, parameters }) => ({ name, description, parameters }))
+      .sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
   }
 
   async run(calls: readonly ToolCall[], signal: AbortSignal,
@@ -112,10 +122,10 @@ export class ToolPipeline {
       exec.signal.throwIfAborted();
 
       stage = "tool_output";
-      const value = deepFreeze(tool.output.validate(raw));
+      const value = deepFreeze(tool.output.validate(raw) ?? null);
       const content = tool.output.render(call.args, value);
       const presentationMeta = tool.output.presentationMeta?.(call.args, value);
-      result = { ...timing(), ok: true, value, content, presentationMeta };
+      result = { ...timing(), ok: true, value, content, ...(presentationMeta !== undefined && { presentationMeta }) };
     } catch (error) {
       const errorCode = signal.aborted ? "aborted" : timeoutSignal?.aborted && stage === "tool_execution"
         ? "timeout" : error instanceof ToolFailure ? error.code
@@ -131,9 +141,15 @@ export class ToolPipeline {
         ...context, result: deepFreeze(result), content: structuredClone(result.content),
         presentationMeta: structuredClone(result.presentationMeta),
       }), signal);
+      // Run instance-specific handlers only after shared hooks finish rendering.
+      for (const handler of [...this.presentationHandlers]) {
+        await abortable(() => handler(presentation), signal);
+      }
       deepFreeze(presentation.content);
       deepFreeze(presentation.presentationMeta);
-      return { ...result, content: presentation.content, presentationMeta: presentation.presentationMeta };
+      const { presentationMeta: _original, ...settled } = result;
+      return { ...settled, content: presentation.content,
+        ...(presentation.presentationMeta !== undefined && { presentationMeta: presentation.presentationMeta }) };
     } catch (error) {
       if (!result.ok) return result;
       return failure(signal.aborted ? "aborted" : "tool_post_execute", errorMessage(error));
