@@ -15,8 +15,13 @@ async function doctor() {
     return;
   }
   const client = new D5LiteCliClient({ ...located, workDir: tmpdir() });
-  for (const command of ["doctor", "help"] as const) {
-    const { ok, exitCode, payload } = await client[command]();
+  for (const [command, probe] of [
+    ["doctor", () => client.doctor()],
+    ["help", () => client.help()],
+    ["help search", () => client.help({ search: "color", limit: 3 })],
+  ] as const) {
+    const { ok, exitCode, payload } = await probe();
+    if (!ok) process.exitCode = 1;
     const { adapters, contractSet } = payload;
     const summarySet = object(contractSet) ? { apiVersion: contractSet.apiVersion,
       digest: contractSet.digest, fileCount: contractSet.fileCount } : null;
