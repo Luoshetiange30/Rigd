@@ -30,6 +30,31 @@ test("locator priority, registry hives, installed docs/skill and PATH fallback",
   assert.throws(() => locateD5LiteCli(empty), /D5_LITE_WORKFLOW_CLI/);
 });
 
+test("skill lookup prefers common docs, docs, user skills, then install fallbacks", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "skills-"));
+  t.after(() => rm(dir, { recursive: true }));
+  const cliPath = join(dir, "cli");
+  await writeFile(cliPath, "");
+  await chmod(cliPath, 0o700);
+  const docsRoot = join(dir, "dsl");
+  const home = join(dir, "home");
+  const locate = (env: NodeJS.ProcessEnv) => locateD5LiteCli({ cliPath, docsRoot, env }).skillDir;
+  const env = { USERPROFILE: home, HOME: dir };
+  const install = join(dir, "skills", "d5lite-ops-author");
+  const user = join(home, ".agents", "skills", "d5lite-ops-author");
+  const docs = join(docsRoot, "skills", "d5lite-ops-author");
+  const common = join(docsRoot, "common", "skills", "d5lite-ops-author");
+  await mkdir(install, { recursive: true });
+  await mkdir(user, { recursive: true });
+  assert.equal(locate({}), install);
+  assert.equal(locate({ HOME: home }), user);
+  assert.equal(locate(env), user);
+  await mkdir(docs, { recursive: true });
+  assert.equal(locate(env), docs);
+  await mkdir(common, { recursive: true });
+  assert.equal(locate(env), common);
+});
+
 test("temporary canonical input, nonzero diagnostics and cleanup even after invalid JSON", async t => {
   const workDir = await mkdtemp(join(tmpdir(), "cli-"));
   t.after(() => rm(workDir, { recursive: true }));
@@ -49,27 +74,72 @@ test("temporary canonical input, nonzero diagnostics and cleanup even after inva
   assert.deepEqual(await readdir(workDir), []);
 });
 
-test("arguments reject option injection, bad enums, control bytes, timeouts and digests", async () => {
+function recordingClient() {
   const calls: (readonly string[])[] = [];
   const client = new D5LiteCliClient({ cliPath: "mock", workDir: ".", runner: async (_, args) => {
     calls.push(args);
     return { exitCode: 0, stdout: "{}", stderr: "", truncated: false };
   } });
+  return { client, calls };
+}
+
+test("help uses positional modes and rejects conflicting options before spawn", async () => {
+  const { client, calls } = recordingClient();
+  for (const conflict of [{ operation: "op" }, { topic: "topic" }, { workflow: "wf" }, { dev: false }]) {
+    await assert.rejects(client.help({ search: "color", ...conflict }), /search/);
+  }
+  for (const conflict of [{ topic: "topic" }, { workflow: "wf" }]) {
+    await assert.rejects(client.help({ operation: "op", ...conflict }), /operation/);
+  }
+  for (const mode of [{}, { topic: "topic" }, { workflow: "wf" }, { operation: "op" }]) {
+    await assert.rejects(client.help({ ...mode, limit: 1 }), /limit requires search/);
+  }
+  await client.help();
+  await client.help({ topic: "topics", dev: true });
+  await client.help({ workflow: "wf" });
+  await client.help({ workflow: "wf", topic: "topics", dev: true });
+  await client.help({ operation: "su.test", dev: true });
+  await client.help({ search: "color", limit: 3 });
+  assert.deepEqual(calls, [
+    ["help", "--json"],
+    ["help", "topics", "--dev", "--json"],
+    ["--workflow", "wf", "help", "--json"],
+    ["--workflow", "wf", "help", "topics", "--dev", "--json"],
+    ["help", "operation", "su.test", "--dev", "--json"],
+    ["help", "search", "color", "--limit", "3", "--json"],
+  ]);
+});
+
+test("doctor requires explicit online mode for adapter options and a single host selector", async () => {
+  const { client, calls } = recordingClient();
+  for (const option of [{ target: "lite" }, { hostId: "id" }, { hostPid: 42 }, { timeoutMs: 500 }] as const) {
+    await assert.rejects(client.doctor(option), /online: true/);
+    await assert.rejects(client.doctor({ online: false, ...option }), /online: true/);
+  }
+  await assert.rejects(client.doctor({ online: true, hostId: "id", hostPid: 42 }), /hostId or hostPid/);
+  await client.doctor();
+  await client.doctor({ online: true, target: "su-lite", timeoutMs: 500, hostPid: 42 });
+  await client.doctor({ online: true, hostId: "id" });
+  assert.deepEqual(calls, [
+    ["doctor", "--json"],
+    ["doctor", "--online", "--target", "su-lite", "--host-pid", "42", "--timeout-ms", "500", "--json"],
+    ["doctor", "--online", "--host-id", "id", "--json"],
+  ]);
+});
+
+test("arguments reject option injection, bad enums, control bytes, timeouts and digests", async () => {
+  const { client, calls } = recordingClient();
   for (const topic of ["", "\0", "x\ny", "a\r", "--file"]) await assert.rejects(client.help({ topic }));
-  for (const timeoutMs of [-1, 0, NaN, Infinity, 2 ** 31]) await assert.rejects(client.doctor({ timeoutMs }));
-  await assert.rejects(client.doctor({ target: "other" as "su" }));
+  for (const timeoutMs of [-1, 0, NaN, Infinity, 2 ** 31]) await assert.rejects(client.doctor({ online: true, timeoutMs }));
+  await assert.rejects(client.doctor({ online: true, target: "other" as "su" }));
   await assert.rejects(client.doctor({ online: "yes" as unknown as boolean }));
-  await assert.rejects(client.help({ limit: 1.5 }));
+  await assert.rejects(client.help({ search: "color", limit: 1.5 }));
   const files = { workflowFile: "file", receiptFile: "receipt" };
   await assert.rejects(client.executeWorkflow({ ...files, approvePlan: "sha256:bad" }));
   await assert.rejects(client.resumeWorkflow({ ...files, hostPid: 0 }));
   assert.equal(calls.length, 0);
-  await client.help({ operation: "su.test", limit: 2, dev: true });
-  await client.doctor({ online: true, target: "su-lite" });
   await client.executeWorkflow({ ...files, approvePlan: "a".repeat(64), details: true });
-  assert.deepEqual(calls[0], ["help", "--operation", "su.test", "--limit", "2", "--dev", "--json"]);
-  assert.deepEqual(calls[1], ["doctor", "--online", "--target", "su-lite", "--json"]);
-  assert(calls[2].includes("--approve-plan"));
+  assert(calls[0].includes("--approve-plan"));
 });
 
 test("spawn scrubs sensitive env, preserves literal arguments and bounds combined UTF-8 bytes", async () => {

@@ -9,7 +9,7 @@ import { createD5LitePlugin, D5LiteCliClient } from "../src/index.js";
 const planDigest = "sha256:" + "a".repeat(64);
 const workflow = { workflow: { operation: "lite.test" } };
 
-async function setup(t: TestContext, risk = "write", returned = planDigest,
+async function setup(t: TestContext, risk: string | { overall?: string; counts: object } = "write", returned = planDigest,
   beforeRead?: (workflowFile: string, receiptFile: string, signal: AbortSignal) => Promise<void>) {
   const workDir = await mkdtemp(join(tmpdir(), "plans-"));
   const host = new PluginHost();
@@ -26,6 +26,7 @@ async function setup(t: TestContext, risk = "write", returned = planDigest,
     }
     const bad = args[1] === "validate";
     const data = bad ? { diagnostics: [{ code: "repair" }] }
+      : typeof risk === "object" ? { plan: { approval: { planDigest: returned }, risk } }
       : { planDigest: returned, risk, contractSetDigest: "set", effectiveRequires: ["lite"], segments: [1] };
     return { exitCode: bad ? 1 : 0, stdout: JSON.stringify(data), stderr: "", truncated: false };
   } });
@@ -49,6 +50,38 @@ test("six tools, compiler diagnostics and frozen plan metadata", async t => {
   const plan = await run("plan", workflow);
   assert(plan.ok && Object.isFrozen(plan.value));
   assert.equal((plan.value as { contractSetDigest: string }).contractSetDigest, "set");
+});
+
+test("help renders compact multiline operation details without changing canonical results", async t => {
+  const { host } = await setup(t);
+  const { output } = host.tools.find(tool => tool.name === "d5_help")!;
+  const operation = { name: "lite.light.patch.color" };
+  const contracts = [{ version: 1 }];
+  const sections = [{ text: "x".repeat(45_000) }];
+  const raw = { ok: true, payload: { operation, contracts, sections }, diagnostics: [], stderr: "verbose log" };
+  const value = output.validate(structuredClone(raw));
+  const [block] = output.render({ operation: operation.name }, value);
+  assert.equal(block.text, JSON.stringify({ ok: true, operation, contracts }, null, 2));
+  assert.deepEqual(value, raw);
+
+  const search = { ok: true, payload: { matches: [operation] } };
+  assert.equal(output.render({ search: "color" }, { ...search, stderr: "log" })[0].text,
+    JSON.stringify(search, null, 2));
+  const failure = { ...raw, ok: false, diagnostics: [{ severity: "error", code: "invalid_arguments" }] };
+  assert.equal(output.render({ operation: operation.name }, failure)[0].text, JSON.stringify(failure, null, 2));
+});
+
+test("nested plan approval digest and overall risk drive execution approval", async t => {
+  for (const overall of ["readOnly", "safeWrite", "confirmWrite", undefined]) {
+    const { run, approvals } = await setup(t, { overall, counts: {} });
+    const plan = await run("plan", workflow);
+    assert(plan.ok);
+    const value = plan.value as { risk: string; planDigest: string };
+    assert.equal(value.risk, overall ?? "unknown");
+    assert.equal(value.planDigest, planDigest);
+    assert((await run("execute", { planDigest })).ok);
+    assert.equal(approvals.length, overall === "readOnly" ? 0 : 1);
+  }
 });
 
 test("invalid, absent, unplanned, tampered or missing plans denied before approval", async t => {

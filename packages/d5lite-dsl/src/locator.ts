@@ -6,6 +6,7 @@ import { deepFreeze, scrubEnv } from "@rigd/smart-loop";
 export interface LocatorOptions {
   cliPath?: string;
   docsRoot?: string;
+  skillDir?: string;
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
   lookupRegistry?: (hive: "HKCU" | "HKLM") => string | undefined;
@@ -59,8 +60,14 @@ export function tryLocateD5LiteCli(options: LocatorOptions = {}) {
     const sibling = join(root, "docs", "DSL");
     const docs = options.docsRoot ?? env.D5_LITE_DOCS_ROOT ?? (directory(sibling) ? sibling : undefined);
     const docsRoot = docs && resolve(docs);
-    const skillDir = [docsRoot, root, join(root, "docs")].flatMap(dir => dir ?
-      ["skills", ".agents/skills", ""].map(sub => join(dir, sub, "d5lite-ops-author")) : []).find(directory);
+    const home = env.USERPROFILE ?? env.HOME;
+    const skillRoots = [
+      ...(docsRoot ? [join(docsRoot, "common", "skills"), join(docsRoot, "skills")] : []),
+      ...(home ? [join(home, ".agents", "skills")] : []),
+      ...(docsRoot ? [join(docsRoot, ".agents", "skills"), docsRoot] : []),
+      ...[root, join(root, "docs")].flatMap(dir => [join(dir, "skills"), join(dir, ".agents", "skills"), dir]),
+    ];
+    const skillDir = options.skillDir ?? skillRoots.map(dir => join(dir, "d5lite-ops-author")).find(directory);
     return deepFreeze({ cliPath, ...(docsRoot && { docsRoot }), ...(skillDir && { skillDir }) });
   }
 }

@@ -22,12 +22,51 @@ const exclusive = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (c
 
 const text = { type: "string" };
 const bool = { type: "boolean" };
-const integer = { type: "integer", minimum: 1 };
-const target = { enum: ["all", "su", "su-lite", "lite"] };
+const integer = { type: "integer", description: "Positive integer (>= 1)." };
+const target = { type: "string", enum: ["all", "su", "su-lite", "lite"] };
 const host = { hostId: text, hostPid: integer, timeoutMs: integer };
-const workflow = { workflow: { type: "object" } };
+const workflow = { workflow: { type: "object", additionalProperties: true } };
 const execute = "d5_workflow_execute";
 const resume = "d5_workflow_resume";
+
+function descriptor(name: string, description: string, properties: JsonObject, required: readonly string[] = []) {
+  const executionMode: "write" | "readonly" = name === execute || name === resume ? "write" : "readonly";
+  return { name, description, executionMode, parameters: { type: "object", properties, required, additionalProperties: false } };
+}
+
+export const D5_TOOL_DESCRIPTORS = deepFreeze({
+  doctor: descriptor("d5_doctor", "Check adapter readiness. Offline by default (pass {}). " +
+    "Set online: true to use target, timeoutMs or either hostId or hostPid.", { online: bool, target, ...host }),
+  help: descriptor("d5_help", "Look up public DSL contracts. Choose one mode: search with optional limit, operation, " +
+    "workflow with optional topic, or topic alone. Pass {} for general help. Omit dev when searching.",
+    { topic: text, workflow: text, operation: text, search: text,
+      limit: { ...integer, description: "Positive integer (>= 1). Only valid with search." },
+      dev: { ...bool, description: "Allowed in all modes except search." } }),
+  validate: descriptor("d5_workflow_validate", "Validate a workflow and return repair diagnostics.", workflow, ["workflow"]),
+  plan: descriptor("d5_workflow_plan", "Pin a workflow and return its digest and risk.", workflow, ["workflow"]),
+  execute: descriptor(execute, "Execute a pinned plan after approval.", { planDigest: text, ...host }, ["planDigest"]),
+  resume: descriptor(resume, "Resume a verified receipt after approval.", { receiptPath: text, planDigest: text, ...host },
+    ["receiptPath"]),
+});
+
+export function workflowProtocolText(skillDir?: string) {
+  return "Always consult d5_help before authoring DSL. Use d5_workflow_validate and repair diagnostics until zero errors. " +
+    "Call d5_workflow_plan for planDigest. Only call d5_workflow_execute with the approved planDigest. " +
+    "Revalidate and replan every patch. Resume only with approval and the returned receiptPath." +
+    (skillDir ? " Consult the installed d5lite-ops-author skill when available." : "");
+}
+
+export function renderD5ToolOutput(name: string, value: unknown) {
+  return JSON.stringify(projectToolResult(name, value), null, 2);
+}
+
+function projectToolResult(name: string, value: unknown) {
+  if (name !== "d5_help" || !object(value) || value.ok !== true || !object(value.payload)) return value;
+  const { operation, contracts } = value.payload;
+  if (operation != null) return { ok: true, operation, ...(contracts ? { contracts } : {}) };
+  const { stderr, ...help } = value;
+  return help;
+}
 
 export function createD5LitePlugin({ client, workDir, skillDir }: {
   client: D5LiteCliClient; workDir: string; skillDir?: string;
@@ -53,11 +92,7 @@ export function createD5LitePlugin({ client, workDir, skillDir }: {
       // Durable receipts under workDir/receipts are intentionally preserved for crash recovery.
     });
     const busy = new Set<string>();
-    ctx.addSystemPromptSection("workflow-protocol",
-      "Always consult d5_help before authoring DSL. Use d5_workflow_validate and repair diagnostics until zero errors. " +
-      "Call d5_workflow_plan for planDigest. Only call d5_workflow_execute with the approved planDigest. " +
-      "Revalidate and replan every patch. Resume only with approval and the returned receiptPath." +
-      (skillDir ? " Consult the installed d5lite-ops-author skill when available." : ""));
+    ctx.addSystemPromptSection("workflow-protocol", workflowProtocolText(skillDir));
 
     function receiptFor(args: JsonObject) {
       const path = argument(args.receiptPath);
@@ -105,10 +140,10 @@ export function createD5LitePlugin({ client, workDir, skillDir }: {
       }
     });
 
-    function register(name: string, description: string, properties: JsonObject, required: string[],
+    function register(tool: ReturnType<typeof descriptor>,
       run: (args: JsonObject, exec: ToolExecution) => Promise<unknown>) {
-      ctx.registerTool({ name, description, executionMode: name === execute || name === resume ? "write" : "readonly",
-        parameters: deepFreeze({ type: "object", properties, required, additionalProperties: false }),
+      const { name, parameters: { properties, required } } = tool;
+      ctx.registerTool({ ...tool,
         execute(args, exec) {
           if (!object(args) || Object.keys(args).some(k => !Object.hasOwn(properties, k))
             || required.some(k => !Object.hasOwn(args, k))) throw new Error("Invalid arguments for " + name);
@@ -121,22 +156,20 @@ export function createD5LitePlugin({ client, workDir, skillDir }: {
         output: { validate(value) {
           if (!object(value) || typeof value.ok !== "boolean") throw new Error("Invalid D5 result");
           return value;
-        }, render: (_, value) => [{ type: "text", text: JSON.stringify(value) }] },
+        }, render: (_, value) => [{ type: "text", text: renderD5ToolOutput(name, value) }] },
       });
     }
 
-    register("d5_doctor", "Check adapter readiness.", { online: bool, target, ...host }, [],
-      (args, { signal }) => client.doctor(args, signal));
-    register("d5_help", "Look up public DSL operations and contracts.",
-      { topic: text, workflow: text, operation: text, search: text, limit: integer, dev: bool }, [],
-      (args, { signal }) => client.help(args, signal));
-    register("d5_workflow_validate", "Validate a workflow and return repair diagnostics.", workflow, ["workflow"],
+    const tools = D5_TOOL_DESCRIPTORS;
+    register(tools.doctor, (args, { signal }) => client.doctor(args, signal));
+    register(tools.help, (args, { signal }) => client.help(args, signal));
+    register(tools.validate,
       async (args, { signal }) => {
         if (!object(args.workflow)) throw new Error("Expected workflow");
         const { ok, diagnostics, payload } = await client.validateWorkflow(args.workflow, signal);
         return { ok, diagnostics, raw: payload };
       });
-    register("d5_workflow_plan", "Pin a workflow and return its digest and risk.", workflow, ["workflow"],
+    register(tools.plan,
       async (args, { signal }) => {
         if (!object(args.workflow)) throw new Error("Expected workflow");
         const data = canonical(args.workflow);
@@ -217,9 +250,7 @@ export function createD5LitePlugin({ client, workDir, skillDir }: {
         } finally { busy.delete(receiptPath); }
       }
     }
-    register(execute, "Execute a pinned plan after approval.", { planDigest: text, ...host }, ["planDigest"],
-      (args, exec) => dispatch(execute, args, exec));
-    register(resume, "Resume a verified receipt after approval.", { receiptPath: text, planDigest: text, ...host },
-      ["receiptPath"], (args, exec) => dispatch(resume, args, exec));
+    register(tools.execute, (args, exec) => dispatch(execute, args, exec));
+    register(tools.resume, (args, exec) => dispatch(resume, args, exec));
   } };
 }

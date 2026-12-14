@@ -14,7 +14,8 @@
     "packages/*"
   ],
   "scripts": {
-    "dsh:web": "npx.cmd @deepseek-ai/dsh@0.2.2-rc.5 web --no-open",
+    "build": "npm --workspace packages/smart-loop run build && npm --workspace packages/d5lite-dsl run build",
+    "dsh:web": "npm run build && npx.cmd @deepseek-ai/dsh@0.2.2-rc.5 web --patch ./rigd-dsh.yml --no-open",
     "dsh:version": "npx.cmd @deepseek-ai/dsh@0.2.2-rc.5 --version"
   }
 }

@@ -2,9 +2,15 @@
   "name": "@rigd/d5lite-dsl",
   "version": "0.1.0",
   "type": "module",
-  "exports": { "types": "./dist/src/index.d.ts", "default": "./dist/src/index.js" },
+  "exports": {
+    ".": { "types": "./dist/src/index.d.ts", "default": "./dist/src/index.js" },
+    "./dsh-plugin": { "types": "./dist/src/dsh-plugin.d.ts", "default": "./dist/src/dsh-plugin.js" }
+  },
   "engines": { "node": ">=24" },
-  "dependencies": { "@rigd/smart-loop": "0.1.0" },
+  "dependencies": {
+    "@rigd/smart-loop": "0.1.0",
+    "yaml": "^2.9.1"
+  },
   "scripts": {
     "typecheck": "tsc --noEmit",
     "build": "tsc",

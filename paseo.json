@@ -7,7 +7,7 @@
   "scripts": {
     "dsh-web": {
       "type": "service",
-      "command": "npx.cmd @deepseek-ai/dsh@0.2.2-rc.5 web --no-open"
+      "command": "npm.cmd run dsh:web"
     }
   }
 }

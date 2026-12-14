@@ -137,14 +137,28 @@ export class D5LiteCliClient {
   }
 
   async doctor(o: DoctorOptions = {}, signal?: AbortSignal) {
+    if (o.online !== true && [o.target, o.timeoutMs, o.hostId, o.hostPid].some(value => value !== undefined)) {
+      throw new Error("target, timeoutMs, hostId and hostPid require online: true");
+    }
+    if (o.hostId !== undefined && o.hostPid !== undefined) throw new Error("Choose either hostId or hostPid");
     if (o.target !== undefined && !["all", "su", "su-lite", "lite"].includes(o.target)) throw new Error("Invalid target");
     return this.run(["doctor", ...flag("--online", o.online), ...option("--target", o.target), ...host(o)], signal, o.timeoutMs);
   }
 
   async help(o: HelpOptions = {}, signal?: AbortSignal) {
-    return this.run(["help", ...option("--workflow", o.workflow), ...option("--topic", o.topic),
-      ...option("--operation", o.operation), ...option("--search", o.search), ...option("--limit", o.limit, true),
-      ...flag("--dev", o.dev)], signal);
+    if (o.search !== undefined) {
+      if ([o.operation, o.topic, o.workflow, o.dev].some(value => value !== undefined)) {
+        throw new Error("search accepts only an optional limit");
+      }
+      return this.run(["help", "search", argument(o.search), ...option("--limit", o.limit, true)], signal);
+    }
+    if (o.limit !== undefined) throw new Error("limit requires search");
+    if (o.operation !== undefined) {
+      if (o.topic !== undefined || o.workflow !== undefined) throw new Error("operation cannot be combined with topic or workflow");
+      return this.run(["help", "operation", argument(o.operation), ...flag("--dev", o.dev)], signal);
+    }
+    return this.run([...option("--workflow", o.workflow), "help",
+      ...(o.topic !== undefined ? [argument(o.topic)] : []), ...flag("--dev", o.dev)], signal);
   }
 
   private async compile(action: string, workflow: JsonObject, signal?: AbortSignal) {
@@ -165,10 +179,12 @@ export class D5LiteCliClient {
   async planWorkflow(workflow: JsonObject, signal?: AbortSignal) {
     const result = await this.compile("plan", workflow, signal);
     const plan = object(result.payload.plan) ? result.payload.plan : result.payload;
-    const { planDigest, contractSetDigest, risk, effectiveRequires, segments } = plan;
+    const { approval, contractSetDigest, risk, effectiveRequires, segments } = plan;
+    const planDigest = plan.planDigest ?? (object(approval) ? approval.planDigest : undefined);
     return deepFreeze({ ...result, planDigest: typeof planDigest === "string" ? planDigest : null,
       contractSetDigest: typeof contractSetDigest === "string" ? contractSetDigest : null,
-      risk: typeof risk === "string" ? risk : "unknown", effectiveRequires: effectiveRequires ?? [],
+      risk: typeof risk === "string" ? risk : object(risk) && typeof risk.overall === "string" ? risk.overall : "unknown",
+      effectiveRequires: effectiveRequires ?? [],
       segments: Array.isArray(segments) ? segments : [] });
   }
 
