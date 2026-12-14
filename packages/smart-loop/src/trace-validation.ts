@@ -60,7 +60,8 @@ export function validEvent(e: Event, history: readonly Message[], sessionId?: st
   switch (e.type) {
     case "session/seed": return !history.length && Array.isArray(e.messages) && e.messages.every(message);
     case "session/recovered": return e.reason === "truncated_tail";
-    case "turn/start": return true;
+    case "turn/start": return (e.parentSessionId === undefined && e.parentCallId === undefined)
+      || (typeof e.parentSessionId === "string" && typeof e.parentCallId === "string");
     case "step/start": case "step/end": return step;
     case "user/message": return string(e.text) && ["prompt", "queue", "steer", "reflection"].includes(e.source);
     case "assistant/message": return step && string(e.provider) && usage(e.usage)

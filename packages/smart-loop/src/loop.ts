@@ -22,6 +22,8 @@ export interface SmartAgentLoopOptions {
   tier?: ProviderTier;
   maxSteps?: number;
   maxTotalTokens?: number;
+  remainingTokens?: () => number;
+  reportUsage?: (usage: UsageMetrics) => void;
   circuitBreaker?: boolean;
   onSessionEvent?(event: DeepReadonly<SessionEvent>): void | Promise<void>;
   onLiveEvent?(event: DeepReadonly<AgentLiveEvent>): void | Promise<void>;
@@ -172,8 +174,11 @@ export class SmartAgentLoop {
       summary.inputTokens += usage.inputTokens;
       summary.outputTokens += usage.outputTokens;
       summary.cachedInputTokens += usage.cachedInputTokens;
+      this.options.reportUsage?.(usage);
     };
-    const atTokenLimit = () => summary.inputTokens + summary.outputTokens >= this.maxTotalTokens;
+    const remainingTokens = () => Math.min(this.maxTotalTokens - summary.inputTokens - summary.outputTokens,
+      this.options.remainingTokens?.() ?? Infinity);
+    const atTokenLimit = () => remainingTokens() <= 0;
     let ttft: number | undefined;
     let lastFailure: string | undefined;
     let consecutive = 0;
@@ -209,6 +214,7 @@ export class SmartAgentLoop {
           if (this.compactor) {
             const compacted = await this.compactor.plan(step, this.messages, this.systemPrompt, this.anchor, signal,
               async (tier, transcript) => {
+                if (atTokenLimit()) return undefined;
                 const result = await router.complete(tier, {
                   systemPrompt: COMPACTION_SYSTEM_PROMPT, messages: [{ role: "user", text: transcript }], tools: [], signal,
                 }, { onError(attempt) { addUsage(attempt.usage); return atTokenLimit(); } });
@@ -220,6 +226,7 @@ export class SmartAgentLoop {
             if (atTokenLimit()) { summary.stopReason = "max_total_tokens"; break; }
           }
           let model: ModelResponse;
+          if (atTokenLimit()) { summary.stopReason = "max_total_tokens"; break; }
           let observerFailure: { error: unknown } | undefined;
           try {
             model = await router.complete(preStep.tier, {
@@ -273,7 +280,7 @@ export class SmartAgentLoop {
                 reflection = "The same tool call failed twice (" + result.call.name
                   + "). Reconsider its arguments or choose a different approach before retrying.";
               }
-            });
+            }, addUsage, remainingTokens);
           }
           if (consecutive >= 3) { summary.stopReason = "circuit_breaker"; break; }
           if (atTokenLimit()) {

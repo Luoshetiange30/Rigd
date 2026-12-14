@@ -125,7 +125,7 @@ export class ContextCompactor {
 
   async plan(step: number, messages: readonly Message[], systemPrompt: string | undefined,
     anchor: UsageAnchor | undefined, signal: AbortSignal,
-    summarize: (tier: ProviderTier, transcript: string) => Promise<string>): Promise<Compacted | undefined> {
+    summarize: (tier: ProviderTier, transcript: string) => Promise<string | undefined>): Promise<Compacted | undefined> {
     const { contextWindow, highWaterRatio, lowWaterRatio, keepRecentGroups, maskThresholdChars, summarizerTier } = this.options;
     const beforeTokens = anchor ? anchor.tokens + estimate(messages.slice(anchor.messageCount)) : estimate(messages, systemPrompt);
     if (beforeTokens < highWaterRatio * contextWindow) return;
@@ -165,7 +165,10 @@ export class ContextCompactor {
     const transcript = older.map(serialize).join("\n");
     let summary: string;
     try {
-      summary = (await summarize(summarizerTier, transcript)).trim();
+      const response = await summarize(summarizerTier, transcript);
+      // A skipped request must not apply fallback masking or mark the prefix ineffective.
+      if (response === undefined) return;
+      summary = response.trim();
     } catch {
       signal.throwIfAborted();
       return degrade();
