@@ -39,32 +39,71 @@ export class WaterfallBus<Hooks = LoopHooks, Result = ToolResult> {
   }
 
   async run<K extends keyof Hooks>(name: K, value: Hooks[K]): Promise<Hooks[K]> {
-    for (const handler of [...(this.hooks.get(name) ?? [])]) value = (await handler(value)) ?? value;
+    const handlers = this.hooks.get(name);
+    if (!handlers) return value;
+    const strength = { allow: 0, ask: 1, deny: 2 };
+    for (const handler of [...handlers]) {
+      if (!handlers.has(handler)) continue;
+      // Snapshot before invocation, since handlers may mutate their input in place.
+      const prior = name === "tools/pre-execute"
+        ? { ...(value as LoopHooks["tools/pre-execute"]).decision } : undefined;
+      value = (await handler(value)) ?? value;
+      if (prior) {
+        const next = (value as LoopHooks["tools/pre-execute"]).decision;
+        if (strength[prior.kind] >= strength[next.kind]) value = { ...value, decision: prior };
+      }
+    }
     return value;
   }
 
   async broadcastResult(result: Result): Promise<void> {
     const settled = deepFreeze(result);
-    await Promise.allSettled([...this.listeners].map(async listener => listener(settled)));
+    await Promise.allSettled([...this.listeners].map(async listener => {
+      if (this.listeners.has(listener)) await listener(settled);
+    }));
   }
 }
 
 export type GuardDenial = { kind: "deny"; reason: string };
-export type Guard = (context: CallContext) => GuardDenial | undefined | Promise<GuardDenial | undefined>;
+export type GuardDecision = GuardDenial | { kind: "ask"; reason: string } | undefined;
+export type Guard = (context: CallContext) => GuardDecision | Promise<GuardDecision>;
 
 export class MonotonicGuardRegistry {
   private readonly guards = new Set<Guard>();
+  private readonly parents: readonly MonotonicGuardRegistry[];
+  private changes = 0;
+
+  constructor(...parents: (MonotonicGuardRegistry | undefined)[]) {
+    this.parents = [...new Set(parents.filter(parent => parent !== undefined))];
+    for (const parent of this.parents) this.guards.add(context => parent.evaluate(context));
+  }
+
+  // A child dispatch must also notice changes made to inherited policy while it awaits a guard.
+  get revision(): number {
+    return this.parents.reduce((revision, parent) => revision + parent.revision, this.changes);
+  }
 
   register(guard: Guard): () => void {
+    if (!this.guards.has(guard)) this.changes++;
     this.guards.add(guard);
-    return () => { this.guards.delete(guard); };
+    return () => { if (this.guards.delete(guard)) this.changes++; };
   }
 
   async check(context: CallContext): Promise<GuardDenial | undefined> {
+    const decision = await this.evaluate(context);
+    // Callers without an approval channel fail closed.
+    return decision && { kind: "deny", reason: decision.reason };
+  }
+
+  async evaluate(context: CallContext): Promise<GuardDecision> {
+    let approval: GuardDecision;
     for (const guard of [...this.guards]) {
+      if (!this.guards.has(guard)) continue;
       const denial = await guard(context);
       if (denial?.kind === "deny") return denial;
+      if (denial?.kind === "ask") approval ??= denial;
     }
+    return approval;
   }
 }
 

@@ -11,4 +11,9 @@ export * from "./providers/openai-compat.js";
 export * from "./providers/anthropic.js";
 export * from "./providers/router.js";
 export * from "./providers/mock.js";
+export * from "./plugin.js";
+export * from "./cordis-bridge.js";
+export * from "./skills.js";
+export * from "./sandbox.js";
+export * from "./subagent.js";
 

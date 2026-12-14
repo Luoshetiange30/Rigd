@@ -1,16 +1,27 @@
 import type { FallbackRecord, StreamChunk, UsageMetrics } from "./providers/types.js";
+import type { MonotonicGuardRegistry } from "./waterfall.js";
 
 export type ContentBlock = { type: "text"; text: string };
 export type JsonSchema = Record<string, unknown>;
 export interface ToolCall { id: string; name: string; args: unknown }
-export interface ToolExecution { signal: AbortSignal }
+export interface ToolExecution {
+  signal: AbortSignal;
+  readonly callId?: string;
+  readonly approved?: boolean;
+  readonly reportUsage?: (usage: UsageMetrics) => void;
+  readonly remainingTokens?: () => number;
+  readonly guards?: MonotonicGuardRegistry;
+}
 export interface ToolDefinition<TArgs, TOut> {
   name: string;
   description: string;
   executionMode: "readonly" | "write";
   parameters: JsonSchema;
+  isAvailable?(): boolean;
+  resolveReadPath?(args: TArgs): string;
   execute(args: TArgs, exec: ToolExecution): unknown | Promise<unknown>;
   output: {
+    retainMetaOnAbort?: boolean;
     validate(value: unknown): TOut;
     render(args: TArgs, value: TOut): ContentBlock[];
     presentationMeta?(args: TArgs, value: TOut): Record<string, unknown>;
@@ -44,7 +55,7 @@ export type HistoryMessage =
 export type SessionEvent = { sessionId: string; turnId: number; at: number } & (
   | { type: "session/seed"; messages: DeepReadonly<HistoryMessage[]> }
   | { type: "session/recovered"; reason: "truncated_tail" }
-  | { type: "turn/start" }
+  | { type: "turn/start"; parentSessionId?: string; parentCallId?: string }
   | { type: "step/start"; step: number }
   | { type: "context/compacted"; step: number; strategy: "observation_masking" | "llm_summary";
       fallback: boolean; beforeTokens: number; afterTokens: number; compactedCount: number; keptCount: number;

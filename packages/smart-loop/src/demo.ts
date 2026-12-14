@@ -5,7 +5,7 @@ import { setTimeout } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseEnv } from "node:util";
 import { AnthropicProvider, createReadSpillTool, JsonlTracer, loadTraceEvents, MockProvider, OpenAICompatProvider,
-  replaySessionEvents,
+  replaySessionEvents, PluginHost, SandboxPolicy, createSkillsPlugin, createSandboxPlugin, createSubagentTools,
   ProviderRouter, SmartAgentLoop, ToolPipeline, type ProviderAdapter, type RegisteredTool,
   type SmartAgentLoopOptions, type ToolDefinition } from "./index.js";
 
@@ -142,6 +142,79 @@ async function compaction(): Promise<void> {
   console.log("Verified JSONL replay:", tracer.path);
 }
 
+async function v01c(): Promise<void> {
+  const host = new PluginHost();
+  const sessionId = "v01c-" + randomUUID();
+  const traceDirectory = repoRoot + ".rigd/traces";
+  const original = process.env.DEEPSEEK_API_KEY;
+  process.env.DEEPSEEK_API_KEY = "demo-sentinel";
+  try {
+    await host.use(createSandboxPlugin(new SandboxPolicy({ workspaceRoot: repoRoot })));
+    await host.use(createSkillsPlugin(repoRoot + "skills"));
+    const times: { start: number; end: number }[] = [];
+    const researcher = new MockProvider("research", async request => {
+      const start = performance.now();
+      await setTimeout(80, undefined, { signal: request.signal });
+      times.push({ start, end: performance.now() });
+      const task = request.messages[0];
+      return { chunks: [{ type: "text", text: task.role === "user" ? task.text + " reviewed." : "" },
+        { type: "usage", usage: { inputTokens: 40, outputTokens: 5 } }] };
+    });
+    await host.use({ name: "delegation", setup(ctx) {
+      ctx.addSystemPromptSection("roles", "Delegate independent review tasks to researchers.");
+      for (const tool of createSubagentTools({ parentSessionId: sessionId, traceDirectory,
+        router: new ProviderRouter({ fast: [researcher] }), tools: () => host.tools,
+        roles: [{ name: "researcher", description: "Review one topic", executionMode: "readonly",
+          systemPrompt: "Summarize your review.", allowedTools: ["load_skill"] }] })) ctx.registerTool(tool);
+      ctx.registerTool(sampleTool("inspect", "readonly", () => "unexpected"));
+    } });
+    const systemPrompt = host.buildSystemPrompt("Review a change.");
+    assert.ok(systemPrompt.startsWith("Review a change.\n\nDelegate"));
+    const skill = { name: "rigd-pr-review" };
+    const calls = [
+      { name: "load_skill", args: skill },
+      { name: "load_skill", args: { ...skill, reference: "references/security-checklist.md" } },
+      { name: "inspect", args: { path: ".env" } },
+      { name: "run_command", args: { command: "node", args: ["-e", "console.log('DEEPSEEK_API_KEY' in process.env)"] } },
+      ...["Paths", "Lifecycle"].map(task => ({ name: "spawn_readonly_subagent", args: { role: "researcher", task } })),
+    ];
+    const provider = new MockProvider("review", (request, i) => {
+      assert.equal(request.systemPrompt, systemPrompt);
+      const batch = i === 0 ? calls.slice(0, 1) : i === 1 ? calls.slice(1) : [];
+      return batch.length ? { chunks: batch.map(call => ({ type: "tool-call", call: { ...call, id: call.name + calls.indexOf(call) } })) }
+        : { chunks: [{ type: "text", text: "Review complete." }] };
+    });
+    const { loop, tracer } = tracedLoop("review", { sessionId, systemPrompt,
+      pipeline: host.createPipeline({ approve: ({ call }) => call.id === "run_command3" }),
+      router: new ProviderRouter({ fast: [provider] }) });
+    const [summary] = await loop.run("Review security and lifecycle.");
+    assert.equal(summary.stopReason, "completed");
+    const results = loop.history.filter(message => message.role === "tool").map(message => message.result);
+    assert.match(results[0].content[0].text, /Review a Rigd/);
+    assert.match(results[1].content[0].text, /Security checklist/);
+    assert.equal(host.buildSystemPrompt("Review a change."), systemPrompt);
+    assert.ok(!results[2].ok && results[2].errorCode === "denied");
+    assert.match(results[3].content[0].text, /Exit 0\s+false/);
+    console.log("Stable skill prefix, reference loaded, .env denied, child environment scrubbed.");
+    assert.equal(times.length, 2);
+    assert.ok(Math.max(...times.map(t => t.start)) < Math.min(...times.map(t => t.end)));
+    console.log("Overlapping researchers (ms)", times);
+    for (const result of results.slice(4)) {
+      const meta = result.presentationMeta?.subagent as { tracePath: string; parentCallId: string };
+      assert.equal(meta.parentCallId, result.call.id);
+      assert.equal((await loadTraceEvents(meta.tracePath)).at(-1)?.type, "turn/end");
+      console.log(result.content[0].text, meta.tracePath);
+    }
+    console.log(tracer.formatTurnSummary(1), tracer.path);
+  } finally {
+    if (original === undefined) delete process.env.DEEPSEEK_API_KEY;
+    else process.env.DEEPSEEK_API_KEY = original;
+    await host.disposeAll();
+    assert.equal(host.tools.length, 0);
+    assert.equal(host.buildSystemPrompt(), "");
+  }
+}
+
 async function live(prompt: string): Promise<void> {
   await loadEnv();
   const env = process.env;
@@ -195,12 +268,13 @@ async function live(prompt: string): Promise<void> {
 const args = process.argv.slice(2);
 try {
   if (args[0] === "--exp" && args[1] === "barrier" && args.length === 2) await barrier();
+  else if (args[0] === "--exp" && args[1] === "v01c" && args.length === 2) await v01c();
   else if (args[0] === "--exp" && args[1] === "compaction" && args.length === 2) await compaction();
   else if (args[0] === "--exp" && args[1] === "circuit-breaker" && args.length === 2) await circuitBreaker();
   else if (args[0] === "--live" && (args.length === 1 || (args.length === 3 && args[1] === "--prompt"))) {
     await live(args[2] ?? "Read the demo counter, increment it once, and report the new value.");
   } else {
-    console.error('Usage: demo --exp barrier|circuit-breaker|compaction or demo --live [--prompt "..."]');
+    console.error('Usage: demo --exp barrier|circuit-breaker|compaction|v01c or demo --live [--prompt "..."]');
     process.exitCode = 1;
   }
 } catch (error) {
