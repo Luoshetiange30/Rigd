@@ -1,6 +1,14 @@
 import { lstat, mkdir, realpath } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 
+export function validateD5Options(mode: unknown, roots: unknown) {
+  if (mode !== undefined && mode !== "ask" && mode !== "auto-planned") throw new RangeError("Invalid approvalMode");
+  if (roots !== undefined && (!Array.isArray(roots) ||
+    Array.from(roots).some(root => typeof root !== "string" || !root.trim()))) {
+    throw new TypeError("previewRoots must be an array of non-empty paths");
+  }
+}
+
 export type JsonObject = Record<string, unknown>;
 export function object(value: unknown): value is JsonObject {
   return !!value && typeof value === "object" && !Array.isArray(value);
@@ -31,6 +39,9 @@ export function canonical(workflow: JsonObject) {
   });
 }
 
+// workDir must be exclusively controlled by the current user. Node mode bits do
+// not enforce Windows privacy. Use OS ACLs to exclude other users and isolate
+// malicious same-user writers with a separate OS identity or container.
 // Check every existing ancestor before creating a child, including Windows junctions.
 export async function privateDir(path: string): Promise<string> {
   const root = resolve(argument(path));

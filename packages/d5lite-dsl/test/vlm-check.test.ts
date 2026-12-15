@@ -1,3 +1,4 @@
+import { testFileLink } from "./file-link.js";
 import assert from "node:assert/strict";
 import { link, mkdir, symlink, unlink, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -35,7 +36,8 @@ function fixture(color: number, rows: Buffer, width = 2, height = 2) {
 test("exact contrast and clipping thresholds", async t => {
   const stats = await analyzePngFile(await file(t));
   assert(Object.isFrozen(stats));
-  assert.deepEqual(stats, { width: 2, height: 1, pixelCount: 2, meanLuminance: 127.5,
+  assert.deepEqual(stats, { bands: { topLuma: 127.5, midLuma: 127.5, bottomLuma: 127.5 },
+    width: 2, height: 1, pixelCount: 2, meanLuminance: 127.5,
     stdDevContrast: 127.5, blownHighlightPct: 50, crushedShadowPct: 50 });
   const bounds = analyzePngBuffer(fixture(0, Buffer.from([0, 10, 250]), 2, 1));
   assert.equal(bounds.blownHighlightPct + bounds.crushedShadowPct, 0);
@@ -142,14 +144,7 @@ test("preview rejects traversal, hard links, file symlinks, junctions and out-of
   await assert.rejects(analyzePngFile(path, root), /Outside/);
   await assert.rejects(analyzePngFile(root + "/../preview.png"), /traversal/);
   await assert.rejects(analyzePngFile(path + "\0"), /Invalid/);
-  try {
-    await symlink(path, other, "file");
-  } catch (error) {
-    if (process.platform !== "win32" || (error as NodeJS.ErrnoException).code !== "EPERM") throw error;
-    t.diagnostic("Windows denied file symlink creation. Exercising a junction at the leaf instead.");
-    // Windows without CreateSymbolicLink privilege still supports junction reparse points.
-    await symlink(dir, other, "junction");
-  }
+  await testFileLink(path, other);
   await assert.rejects(analyzePngFile(other), /link/);
   const escape = join(root, "escape");
   await symlink(dir, escape, "junction");

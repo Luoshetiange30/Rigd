@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
-import { link, mkdir, mkdtemp, rm, symlink, unlink, writeFile } from "node:fs/promises";
+import { link, mkdir, mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
+import fs from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { test, type TestContext } from "node:test";
+import { testFileLink } from "./file-link.js";
 import plugin, { apply, type DshPluginContext } from "../src/dsh-plugin.js";
-import { D5LiteCliClient, type D5CliRunner } from "../src/index.js";
+import { createD5LitePlugin, encodeRgbPng, D5LiteCliClient, type D5CliRunner } from "../src/index.js";
 
 type Tool = Parameters<DshPluginContext["tools"]["register"]>[0];
 type Skills = NonNullable<DshPluginContext["skills"]>;
@@ -36,12 +39,12 @@ async function setup(t: TestContext, runner?: D5CliRunner) {
     if (args.includes("--receipt")) await writeFile(args[args.indexOf("--receipt") + 1], "{}");
     return { exitCode: 0, stderr: "", truncated: false, stdout: JSON.stringify({ planDigest, risk: "confirmWrite" }) };
   }) });
-  function mount(skillDir?: string, registerSkills?: boolean) {
-    assert.equal(apply(h.ctx, { client, workDir, skillDir, registerSkills }), undefined);
+  function mount(skillDir?: string, registerSkills?: boolean, approvalMode?: "auto-planned") {
+    assert.equal(apply(h.ctx, { client, workDir, skillDir, registerSkills, approvalMode, timeoutMs: approvalMode ? 600_000 : undefined }), undefined);
   }
   const run = (name: string, args: unknown, context: Parameters<Tool["execute"]>[1] = exec) =>
     h.tools.get(name)!.execute(args, context);
-  return { ...h, calls, workDir, mount, run };
+  return { ...h, client, calls, workDir, mount, run };
 }
 
 function checkSchema(schema: unknown) {
@@ -58,12 +61,12 @@ function checkSchema(schema: unknown) {
   if ("type" in schema && schema.type === "object") assert("additionalProperties" in schema);
 }
 
-test("Cordis registers the six tools and workflow prompt synchronously with supported schemas", async t => {
+test("Cordis registers the seven tools and workflow prompt synchronously with supported schemas", async t => {
   const h = await setup(t);
   assert.deepEqual(plugin.inject, ["tools", "systemPrompt"]);
   h.mount();
   assert.deepEqual([...h.tools.keys()], ["d5_doctor", "d5_help", "d5_workflow_validate", "d5_workflow_plan",
-    "d5_workflow_execute", "d5_workflow_resume"]);
+    "d5_workflow_execute", "d5_workflow_resume", "d5_inspect_preview"]);
   for (const tool of h.tools.values()) {
     assert.equal(tool.isConcurrencySafe(), !/_(execute|resume)$/.test(tool.name));
     checkSchema(tool.parameters);
@@ -120,7 +123,7 @@ test("overlapping approvals isolate agents even when external call IDs collide",
   for (const context of contexts) {
     const input = requests.find(r => r.agent === context.agent)!;
     assert.equal(input.callId, context.callId);
-    assert.equal(input.signal, context.signal);
+    assert(input.signal && !input.signal.aborted);
     assert.equal(input.toolName, "d5_workflow_execute");
     assert.match(input.reason, /confirmWrite/);
   }
@@ -156,7 +159,7 @@ test("late skill provider reads fresh YAML and invalidates unsafe files with one
   assert.equal(await provider.get(candidate, {}), undefined);
   assert.equal(invalidations, 1);
   await unlink(file);
-  await symlink(outside, file);
+  await testFileLink(outside, file);
   assert.deepEqual(await provider.list({}), { candidates: [], complete: true });
   assert.equal(h.warnings.length, 1);
 });
@@ -213,4 +216,143 @@ test("an unavailable CLI leaves the web host running without broken tools", t =>
   assert.equal(h.tools.size, 0);
   assert.equal(h.sections.length, 0);
   assert.match(h.warnings[0], /D5_LITE_WORKFLOW_CLI/);
+});
+
+test("dsh auto-planned runs without an approval service", async t => {
+  const h = await setup(t);
+  h.mount(undefined, false, "auto-planned");
+  assert.match(h.sections[0].text, /end-to-end/);
+  await h.run("d5_workflow_plan", { workflow: {} });
+  const result = await h.run("d5_workflow_execute", { planDigest, timeoutMs: 600_000 }) as { receiptPath: string };
+  await h.run("d5_workflow_resume", { receiptPath: result.receiptPath });
+  assert.deepEqual(h.calls, ["plan", "execute", "resume"]);
+});
+
+test("disposal and caller cancellation reach pending approvals with their original reason", async t => {
+  for (const dispose of [true, false]) {
+    const h = await setup(t);
+    const requested = Promise.withResolvers<AbortSignal>();
+    h.ctx.approval = { async request({ signal }) {
+      requested.resolve(signal!);
+      return new Promise((_, reject) => signal!.addEventListener("abort", () => reject(signal!.reason), { once: true }));
+    } };
+    h.mount();
+    await h.run("d5_workflow_plan", { workflow: {} });
+    const controller = new AbortController();
+    const reason = new Error("caller cancelled");
+    const result = h.run("d5_workflow_execute", { planDigest }, { ...exec, signal: controller.signal });
+    const pending = assert.rejects(result, error => dispose ? error instanceof Error && /disposed/.test(error.message) : error === reason);
+    const signal = await requested.promise;
+    if (dispose) await h.dispose();
+    else controller.abort(reason);
+    await pending;
+    assert(signal.aborted);
+    assert.deepEqual(h.calls, ["plan"]);
+  }
+});
+
+test("skill injection follows replacements and checks flags, names and byte limits", async t => {
+  const h = await setup(t);
+  let inject!: (ctx: { skills: Skills }) => void;
+  h.ctx.skills = { registerProvider() { assert.fail("must use inject"); } };
+  h.ctx.inject = (_, callback) => { inject = callback; };
+  h.mount(h.workDir);
+  const providers: Provider[] = [];
+  for (let i = 0; i < 2; i++) inject({ skills: {
+    registerProvider(create) { providers.push(create({ invalidate() {} })); },
+  } });
+  assert.equal(providers.length, 2);
+  const file = join(h.workDir, "SKILL.md");
+  const list = async (meta: string, body = "") => {
+    await writeFile(file, "---\ndescription: test\n" + meta + "\n---\n" + body);
+    return providers[1].list({});
+  };
+  const result = await list("disable-model-invocation: true\nuser-invocable: false");
+  assert.deepEqual(result.candidates[0].invocation, { modelInvocable: false, userInvocable: false });
+  for (const meta of ["name: wrong", "modelInvocable: false", "disableModelInvocation: true",
+    "userInvocable: false", "disable-model-invocation: no", "user-invocable: 1", "#" + "a".repeat(32768)]) {
+    assert.deepEqual((await list(meta)).candidates, []);
+  }
+  assert.deepEqual((await list("", "a".repeat(262144))).candidates, []);
+});
+
+test("dsh preview permits separate temporary render directories and defaults to 768px", async t => {
+  const h = await setup(t);
+  h.mount();
+  const dir = await mkdtemp(join(tmpdir(), "d5-render-"));
+  t.after(() => rm(dir, { recursive: true }));
+  const path = join(dir, "render.png");
+  await writeFile(path, encodeRgbPng(2800, 1400, Buffer.alloc(2800 * 1400 * 3, 100)));
+  const result = await h.run("d5_inspect_preview", { path }) as { thumbnailWidth: number; thumbnailHeight: number };
+  assert.deepEqual([result.thumbnailWidth, result.thumbnailHeight], [768, 384]);
+  assert.deepEqual(h.calls, []);
+});
+
+test("transient skill read errors mark listings incomplete until a successful retry", async t => {
+  const h = await setup(t);
+  let provider!: Provider;
+  h.ctx.skills = { registerProvider(create) { provider = create({ invalidate() {} }); } };
+  h.mount(h.workDir);
+  await h.run("d5_doctor", {});
+  assert.deepEqual(await provider.list({}), { candidates: [], complete: true });
+  await writeFile(join(h.workDir, "SKILL.md"), "---\ndescription: test\n---\nContent");
+  const open = t.mock.method(fs, "open", async () => { throw Object.assign(new Error("busy"), { code: "EBUSY" }); });
+  syncBuiltinESMExports();
+  try { assert.deepEqual(await provider.list({}), { candidates: [], complete: false }); }
+  finally { open.mock.restore(); syncBuiltinESMExports(); }
+  const retry = await provider.list({});
+  assert(retry.complete && retry.candidates.length === 1);
+});
+
+test("invalid approval, timeout and root configuration fail synchronously before registration", async t => {
+  const { client, workDir, tools, ctx, sections } = await setup(t);
+  for (const approvalMode of [null, "", "auto", 1, false] as never[]) {
+    assert.throws(() => createD5LitePlugin({ client, workDir, approvalMode }), RangeError);
+    assert.throws(() => apply(ctx, { client, workDir, approvalMode }), RangeError);
+  }
+  for (const timeoutMs of [0, -1, 1.5, NaN, Infinity, 600001, 2 ** 32, "10", null] as never[]) {
+    assert.throws(() => apply(ctx, { client, workDir, timeoutMs }), RangeError);
+  }
+  for (const previewRoots of [null, "root", [""], [workDir, " "], [1], {}, Array(1)] as never[]) {
+    assert.throws(() => apply(ctx, { client, workDir, previewRoots }), TypeError);
+  }
+  assert.equal(tools.size, 0);
+  assert.equal(sections.length, 0);
+});
+
+test("explicit preview roots replace defaults and an empty list disables reads", async t => {
+  const h = await setup(t);
+  const restricted = await setup(t);
+  const custom = join(h.workDir, "custom");
+  await mkdir(custom);
+  const path = join(custom, "image.png"), outside = join(h.workDir, "outside.png");
+  const png = encodeRgbPng(1, 1, Buffer.alloc(3));
+  await writeFile(path, png);
+  await writeFile(outside, png);
+  const previewRoots = [custom];
+  apply(h.ctx, { workDir: h.workDir, client: h.client, previewRoots });
+  previewRoots.push(tmpdir());
+  await h.run("d5_inspect_preview", { path });
+  await assert.rejects(h.run("d5_inspect_preview", { path: outside }), /Outside allowed root/);
+  apply(restricted.ctx, { workDir: restricted.workDir, client: restricted.client, previewRoots: [] });
+  await assert.rejects(restricted.run("d5_inspect_preview", { path }), /Outside allowed root/);
+});
+
+test("skill provider retries short reads and never parses a partial header", async t => {
+  const h = await setup(t);
+  let provider!: Provider;
+  h.ctx.skills = { registerProvider(create) { provider = create({ invalidate() {} }); } };
+  h.mount(h.workDir);
+  await h.run("d5_doctor", {});
+  await writeFile(join(h.workDir, "SKILL.md"), "---\ndescription: test\n---\nBody");
+  const original = fs.open;
+  const open = t.mock.method(fs, "open", async (...args: Parameters<typeof original>) => {
+    const file = await original(...args);
+    t.mock.method(file, "read", async () => ({ bytesRead: 0 }));
+    return file;
+  });
+  syncBuiltinESMExports();
+  try { assert.deepEqual(await provider.list({}), { candidates: [], complete: false }); }
+  finally { open.mock.restore(); syncBuiltinESMExports(); }
+  assert.equal((await provider.list({})).candidates.length, 1);
 });
