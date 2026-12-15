@@ -195,3 +195,20 @@ test("execution gets a longer default and accepts ten-minute overrides", async t
   await assert.rejects(client.resumeWorkflow({ ...options, timeoutMs: 600_001 }), /timeoutMs/);
   assert.deepEqual(budgets, [30000, 30000, 30000, 30000, 180000, 180000, 600000]);
 });
+
+test("malformed and non-object CLI JSON retain only a complete UTF-8 stderr suffix", async () => {
+  for (const stdout of ["{", "null", "[]", "42", "false", '"string"']) {
+    for (const unit of ["\u6e2c", "\u{1f30d}"]) {
+      const stderr = unit.repeat(600) + "!";
+      const client = new D5LiteCliClient({ cliPath: "mock", workDir: tmpdir(),
+        runner: async () => ({ stdout, stderr, truncated: false, exitCode: 1 }) });
+      const tail = unit.repeat(Math.floor(511 / Buffer.byteLength(unit))) + "!";
+      await assert.rejects(client.help(), (error: Error & { stderr?: string }) => {
+        assert.equal(error.stderr, tail);
+        assert(error.message.endsWith(tail) && !error.message.includes("\ufffd"));
+        assert(Buffer.byteLength(tail) <= 512);
+        return true;
+      });
+    }
+  }
+});

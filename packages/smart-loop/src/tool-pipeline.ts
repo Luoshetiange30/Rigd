@@ -1,7 +1,7 @@
 import { abortable } from "./abort.js";
 import type { UsageMetrics } from "./providers/types.js";
 import { attachSpillHandler, type SpillOptions } from "./spill.js";
-import { deepFreeze, errorMessage, type RegisteredTool, type ToolCall, type ToolResult } from "./types.js";
+import { deepFreeze, errorMessage, type RegisteredTool, type ToolCall, type ToolExecution, type ToolResult } from "./types.js";
 import { MonotonicGuardRegistry, WaterfallBus, type CallContext, type GuardDecision, type LoopHooks } from "./waterfall.js";
 
 export interface ToolPipelineOptions {
@@ -16,6 +16,86 @@ export interface ToolPipelineOptions {
 
 class ToolFailure extends Error {
   constructor(readonly code: string, message: string) { super(message); }
+}
+
+// This identity exists only during synchronous entry into the final write body.
+// Neither guard contexts nor the execution object given to middleware carry it.
+interface WriteDispatch {
+  context: CallContext;
+  revision: number;
+  checkPolicy(call: ToolCall, signal: AbortSignal): Promise<number>;
+}
+const dispatches = new WeakMap<object, WriteDispatch>();
+
+export function consumeWriteDispatch(exec: object, name: string, args: unknown) {
+  const dispatch = dispatches.get(exec);
+  if (dispatch?.context.call.name !== name || dispatch.context.call.args !== args) return;
+  dispatches.delete(exec);
+  return dispatch;
+}
+
+type ExecuteHook = LoopHooks["tools/execute"];
+
+interface ExecutionLayer {
+  duplicate: ToolFailure;
+  accepted?: Promise<unknown>;
+  active: boolean;
+  outer?: ExecutionLayer;
+}
+
+async function runMiddleware(hooks: WaterfallBus, initial: ExecuteHook, exec: ToolExecution) {
+  const started: Promise<unknown>[] = [];
+  let phase: "open" | "draining" | "settled" = "open";
+  let current: ExecutionLayer | undefined;
+
+  // Each handler gets a fresh single-use continuation for the complete chain
+  // below it. Only its own duplicate rejection can select that chain's result.
+  function guard(value: ExecuteHook): ExecuteHook {
+    const { run } = value;
+    const inner = current;
+    const layer: ExecutionLayer = { active: false, duplicate: new ToolFailure("denied", "Tool already dispatched") };
+    if (inner) inner.outer = layer;
+    current = layer;
+    return { ...value, run(supplied) {
+      // During the drain only a still-running wrapper may delegate to its next layer.
+      if (phase === "settled" || (phase === "draining" && !layer.outer?.active)) {
+        return Promise.reject(new ToolFailure("denied", "Invocation settled"));
+      }
+      if (layer.accepted) return Promise.reject(layer.duplicate);
+      // Reserve before calling user code, including synchronous or reentrant hooks.
+      layer.active = true;
+      const accepted = Promise.resolve().then(() => run(supplied)).catch(error => {
+        if (inner?.accepted && error === inner.duplicate) return inner.accepted;
+        throw error;
+      });
+      layer.accepted = accepted;
+      started.push(accepted);
+      // Observe detached failures and close the delegation window on either outcome.
+      const finish = () => { layer.active = false; };
+      void accepted.then(finish, finish);
+      return accepted;
+    } };
+  }
+
+  try {
+    const chain = await abortable(() => hooks.run("tools/execute", guard(initial), guard), exec.signal);
+    exec.signal.throwIfAborted();
+    return await chain.run(exec);
+  } catch (error) {
+    // A hook may invoke its continuation during composition.
+    if (current?.accepted && error === current.duplicate) return await current.accepted;
+    throw error;
+  } finally {
+    phase = "draining";
+    // An accepted wrapper may start another layer after an asynchronous setup.
+    let drained = 0;
+    while (drained < started.length) {
+      const batch = started.slice(drained);
+      drained = started.length;
+      await Promise.allSettled(batch);
+    }
+    phase = "settled";
+  }
 }
 
 export class ToolPipeline {
@@ -85,6 +165,27 @@ export class ToolPipeline {
     return results;
   }
 
+  // Composite tools may check a pinned sub-operation without inheriting approval.
+  private async checkPolicy(call: ToolCall, signal: AbortSignal) {
+    const tool = this.tools.get(call.name);
+    if (!tool) throw new ToolFailure("unknown_tool", call.name);
+    const context = Object.freeze({ call: deepFreeze(call), signal, tool });
+    const { decision } = await abortable(() => this.hooks.run("tools/pre-execute", {
+      ...context, decision: { kind: "allow" },
+    }), signal);
+    if (decision.kind !== "allow") throw new ToolFailure("denied", decision.reason);
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const revision = this.guards.revision;
+      const denial = await abortable(() => this.guards.check(context), signal);
+      if (denial) throw new ToolFailure("denied", denial.reason);
+      if (this.tools.get(call.name) !== tool || tool.isAvailable?.call(tool) === false) {
+        throw new ToolFailure("unknown_tool", call.name);
+      }
+      if (revision === this.guards.revision) return revision;
+    }
+    throw new ToolFailure("denied", "Guard policy kept changing during dispatch");
+  }
+
   private async execute(call: ToolCall, scheduled: RegisteredTool | undefined, signal: AbortSignal,
     reportUsage?: (usage: UsageMetrics) => void, remainingTokens?: () => number): Promise<ToolResult> {
     let startedAt = Date.now();
@@ -125,34 +226,35 @@ export class ToolPipeline {
       const baseSignal = AbortSignal.any([signal, timeoutSignal]);
       const exec = Object.freeze({ signal: baseSignal, callId: call.id,
         approved: decision.kind === "ask", reportUsage, remainingTokens, guards: this.guards });
-      const { run } = await abortable(() => this.hooks.run("tools/execute", {
-        ...context, signal: baseSignal, run: async supplied => {
-          // Middleware can narrow cancellation, but cannot replace the pipeline's authority or accounting.
-          const effective = supplied?.signal && supplied.signal !== baseSignal
-            ? AbortSignal.any([baseSignal, supplied.signal]) : baseSignal;
-          effective.throwIfAborted();
-          const current = Object.freeze({ ...context, signal: effective });
-          // Keep the revision comparison and invocation in the same synchronous continuation.
-          for (let attempt = 0; attempt < 4; attempt++) {
-            const revision = this.guards.revision;
-            const latest: GuardDecision = await abortable(() => this.guards.evaluate(current), effective);
-            if (latest && (latest.kind === "deny" || guard?.kind !== "ask" || latest.reason !== guard.reason)) {
-              throw new ToolFailure("denied", latest.reason);
-            }
-            if (this.tools.get(call.name) !== tool || tool.isAvailable?.call(tool) === false) {
-              throw new ToolFailure("unknown_tool", "Tool registration changed");
-            }
-            effective.throwIfAborted();
-            if (this.guards.revision === revision) {
-              return tool.execute(call.args, Object.freeze({ ...exec, signal: effective }));
-            }
+      const dispatch = async (supplied: ToolExecution) => {
+        // Middleware can narrow cancellation, but cannot replace the pipeline's authority or accounting.
+        const effective = supplied?.signal && supplied.signal !== baseSignal
+          ? AbortSignal.any([baseSignal, supplied.signal]) : baseSignal;
+        effective.throwIfAborted();
+        const current = Object.freeze({ ...context, signal: effective });
+        // Keep the revision comparison and invocation in the same synchronous continuation.
+        for (let attempt = 0; attempt < 4; attempt++) {
+          const revision = this.guards.revision;
+          const latest: GuardDecision = await abortable(() => this.guards.evaluate(current), effective);
+          if (latest && (latest.kind === "deny" || guard?.kind !== "ask" || latest.reason !== guard.reason)) {
+            throw new ToolFailure("denied", latest.reason);
           }
-          throw new ToolFailure("denied", "Guard policy kept changing during dispatch");
-        },
-      }), baseSignal);
-      baseSignal.throwIfAborted();
-      // Drain the executor even after cancellation to preserve pool and barrier exclusivity.
-      const raw = await run(exec);
+          if (this.tools.get(call.name) !== tool || tool.isAvailable?.call(tool) === false) {
+            throw new ToolFailure("unknown_tool", "Tool registration changed");
+          }
+          effective.throwIfAborted();
+          if (this.guards.revision === revision) {
+            const final = Object.freeze({ ...exec, signal: effective });
+            if (tool.executionMode !== "write") return tool.execute(call.args, final);
+            dispatches.set(final, { context: current, revision, checkPolicy: this.checkPolicy.bind(this) });
+            try { return tool.execute(call.args, final); }
+            finally { dispatches.delete(final); }
+          }
+        }
+        throw new ToolFailure("denied", "Guard policy kept changing during dispatch");
+      };
+
+      const raw = await runMiddleware(this.hooks, { ...context, signal: baseSignal, run: dispatch }, exec);
       latencyMs = performance.now() - started;
       if (exec.signal.aborted && tool.output.retainMetaOnAbort) {
         const value = deepFreeze(tool.output.validate(raw));

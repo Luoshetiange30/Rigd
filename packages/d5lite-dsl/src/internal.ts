@@ -1,7 +1,10 @@
 import { lstat, mkdir, realpath } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 
-export function validateD5Options(mode: unknown, roots: unknown) {
+export function validateD5Options(mode: unknown, roots: unknown, maxRenderBytes = 8192) {
+  if (!Number.isInteger(maxRenderBytes) || maxRenderBytes < 1024 || maxRenderBytes > 65536) {
+    throw new RangeError("maxRenderBytes must be an integer from 1024 to 65536");
+  }
   if (mode !== undefined && mode !== "ask" && mode !== "auto-planned") throw new RangeError("Invalid approvalMode");
   if (roots !== undefined && (!Array.isArray(roots) ||
     Array.from(roots).some(root => typeof root !== "string" || !root.trim()))) {
