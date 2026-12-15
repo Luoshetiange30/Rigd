@@ -38,7 +38,8 @@ export class WaterfallBus<Hooks = LoopHooks, Result = ToolResult> {
     return () => { handlers.delete(handler); };
   }
 
-  async run<K extends keyof Hooks>(name: K, value: Hooks[K]): Promise<Hooks[K]> {
+  async run<K extends keyof Hooks>(name: K, value: Hooks[K],
+    afterEach?: (value: Hooks[K]) => Hooks[K]): Promise<Hooks[K]> {
     const handlers = this.hooks.get(name);
     if (!handlers) return value;
     const strength = { allow: 0, ask: 1, deny: 2 };
@@ -48,6 +49,7 @@ export class WaterfallBus<Hooks = LoopHooks, Result = ToolResult> {
       const prior = name === "tools/pre-execute"
         ? { ...(value as LoopHooks["tools/pre-execute"]).decision } : undefined;
       value = (await handler(value)) ?? value;
+      if (afterEach) value = afterEach(value);
       if (prior) {
         const next = (value as LoopHooks["tools/pre-execute"]).decision;
         if (strength[prior.kind] >= strength[next.kind]) value = { ...value, decision: prior };

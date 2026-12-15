@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { link, mkdir, mkdtemp, rm, unlink, writeFile } from "node:fs/promises";
 import fs from "node:fs/promises";
-import { syncBuiltinESMExports } from "node:module";
+import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -61,19 +61,19 @@ function checkSchema(schema: unknown) {
   if ("type" in schema && schema.type === "object") assert("additionalProperties" in schema);
 }
 
-test("Cordis registers the seven tools and workflow prompt synchronously with supported schemas", async t => {
+test("Cordis registers the eight tools and workflow prompt synchronously with supported schemas", async t => {
   const h = await setup(t);
   assert.deepEqual(plugin.inject, ["tools", "systemPrompt"]);
   h.mount();
   assert.deepEqual([...h.tools.keys()], ["d5_doctor", "d5_help", "d5_workflow_validate", "d5_workflow_plan",
-    "d5_workflow_execute", "d5_workflow_resume", "d5_inspect_preview"]);
+    "d5_workflow_apply", "d5_workflow_execute", "d5_workflow_resume", "d5_inspect_preview"]);
   for (const tool of h.tools.values()) {
-    assert.equal(tool.isConcurrencySafe(), !/_(execute|resume)$/.test(tool.name));
+    assert.equal(tool.isConcurrencySafe(), !/_(apply|execute|resume)$/.test(tool.name));
     checkSchema(tool.parameters);
     checkSchema(tool.output.schema);
     const value = { ok: true, payload: { operation: { name: "test" }, sections: ["verbose"] } };
     const view = tool.name === "d5_help" ? { ok: true, operation: value.payload.operation } : value;
-    assert.deepEqual(tool.output.render({}, value), [{ type: "text", text: JSON.stringify(view, null, 2) }]);
+    assert.deepEqual(tool.output.render({}, value), [{ type: "text", text: JSON.stringify(view) }]);
   }
   assert.equal(h.sections.length, 1);
   assert.deepEqual(h.sections[0], { name: "rigd:d5lite-workflow", order: 3150, interpolate: false, text: h.sections[0].text });
@@ -355,4 +355,59 @@ test("skill provider retries short reads and never parses a partial header", asy
   try { assert.deepEqual(await provider.list({}), { candidates: [], complete: false }); }
   finally { open.mock.restore(); syncBuiltinESMExports(); }
   assert.equal((await provider.list({})).candidates.length, 1);
+});
+
+test("dsh forwards the render budget and apply executes end-to-end without a prompt", async t => {
+  const h = await setup(t, async (_, args) => {
+    if (args.includes("--receipt")) await writeFile(args[args.indexOf("--receipt") + 1], "{}");
+    return { stdout: JSON.stringify({ planDigest, results: ["x".repeat(2000)] }), exitCode: 0, truncated: false, stderr: "" };
+  });
+  const config = { client: h.client, workDir: h.workDir };
+  assert.throws(() => apply(h.ctx, { ...config, maxRenderBytes: 0 }), RangeError);
+  apply(h.ctx, { ...config, approvalMode: "auto-planned", maxRenderBytes: 1024 });
+  assert.match(h.sections[0].text, /operations:.*Prefer d5_workflow_apply/);
+  const args = Object.freeze({ workflow: {} });
+  const value = await h.run("d5_workflow_apply", args);
+  const { output, projectContent } = h.tools.get("d5_workflow_apply")!;
+  const text = projectContent(exec, { value: structuredClone(value) })![0].text;
+  const replacement = { ok: true, redacted: true };
+  assert.equal(output.render(args, replacement)[0].text, JSON.stringify(replacement));
+  assert.equal(projectContent(exec, { value: replacement }), undefined);
+  assert.equal(text, output.render({}, value)[0].text);
+  const view = JSON.parse(text);
+  assert(view.spilled && view.ok && view.receiptPath && view.phase === "execute");
+  assert(Buffer.byteLength(text) <= 1024);
+});
+
+// The pinned dsh CLI is installed by npx, outside this npm workspace. Run the
+// real policy waterfall when its public pipeline entry point is on NODE_PATH.
+const require = createRequire(import.meta.url);
+let pipelinePath: string | undefined;
+try { pipelinePath = require.resolve("@deepseek-ai/dsh-tools/pipeline"); }
+catch (error) { if ((error as NodeJS.ErrnoException).code !== "MODULE_NOT_FOUND") throw error; }
+
+if (pipelinePath) test("dsh-tools post-execute replacement cannot expose the original spill", async t => {
+  const { ToolExecutionPipeline } = require(pipelinePath!);
+  const h = await setup(t, async () => ({
+    stdout: JSON.stringify({ operation: "secret".repeat(2000) }), exitCode: 0, truncated: false, stderr: "",
+  }));
+  h.mount();
+  const replacement = { ok: true, redacted: true };
+  let before = "";
+  const pipeline = new ToolExecutionPipeline({
+    tools: { executable: (name: string) => h.tools.get(name), checkGuards() {} },
+    events: { dispatch: () => [] },
+    waterfall(_: unknown, event: string, ...args: any[]) {
+      if (event !== "tools/post-execute") return args.at(-1)();
+      before = args[1].content[0].text;
+      return { kind: "accept", value: replacement };
+    },
+  });
+  const prepared = await pipeline.prepare({ name: "d5_help", arguments: { operation: "test" },
+    callId: "test", signal: new AbortController().signal });
+  assert.equal(prepared.kind, "dispatch");
+  const result = await pipeline.complete(prepared.exec, await pipeline.dispatch(prepared.exec));
+  assert(JSON.parse(before).spillPath);
+  assert.deepEqual(result.value, replacement);
+  assert.equal(result.content[0].text, JSON.stringify(replacement));
 });

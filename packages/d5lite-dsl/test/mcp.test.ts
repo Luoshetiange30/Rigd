@@ -4,7 +4,11 @@ import { PassThrough, Writable } from "node:stream";
 import { test, type TestContext } from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { PluginHost } from "@rigd/smart-loop";
-import { createMcpClientPlugin, McpStdioServer } from "../src/index.js";
+import { mkdtemp, rm } from "node:fs/promises";
+import { join } from "node:path";
+import { tmpdir } from "node:os";
+import { once } from "node:events";
+import { createD5LitePlugin, D5LiteCliClient, createMcpClientPlugin, McpStdioServer } from "../src/index.js";
 
 async function fixture(t: TestContext) {
   const host = new PluginHost();
@@ -273,4 +277,30 @@ test("client rejects an over-budget handshake without writing a partial frame", 
   assert.equal(input.listenerCount("data"), 0);
   assert.equal(output.readableLength, 0);
   await host.disposeAll();
+});
+
+test("MCP lists eight D5 tools and transmits compact and spilled content", async t => {
+  const workDir = await mkdtemp(join(tmpdir(), "mcp-d5-"));
+  const host = new PluginHost();
+  const client = new D5LiteCliClient({ workDir, cliPath: "mock", async runner(_, args) {
+    const operation = args[2] === "large" ? "x".repeat(2000) : "small";
+    return { stdout: JSON.stringify({ operation, docsRoot: "noise" }), exitCode: 0, truncated: false, stderr: "" };
+  } });
+  await host.use(createD5LitePlugin({ client, workDir, maxRenderBytes: 1024 }));
+  const input = new PassThrough(), output = new PassThrough();
+  const server = new McpStdioServer({ host, input, output }).start();
+  t.after(async () => { server.close(); await host.disposeAll(); await rm(workDir, { recursive: true }); });
+  async function request(method: string, params = {}) {
+    const response = once(output, "data");
+    input.write(JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }) + "\n");
+    return JSON.parse((await response)[0]).result;
+  }
+  const { tools } = await request("tools/list");
+  assert.equal(tools.length, 8);
+  assert.equal(tools.find((tool: { name: string }) => tool.name === "d5_workflow_apply").annotations.readOnlyHint, false);
+  const help = async (operation: string) =>
+    (await request("tools/call", { name: "d5_help", arguments: { operation } })).content[0].text;
+  assert.equal(await help("small"), '{"ok":true,"operation":"small"}');
+  const text = await help("large");
+  assert(JSON.parse(text).spilled && Buffer.byteLength(text) <= 1024);
 });

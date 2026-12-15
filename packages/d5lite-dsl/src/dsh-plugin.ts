@@ -1,3 +1,4 @@
+import { isDeepStrictEqual } from "node:util";
 import { randomUUID } from "node:crypto";
 import { homedir, tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
@@ -16,6 +17,7 @@ export interface DshD5LiteConfig {
   cliPath?: string;
   workDir?: string;
   skillDir?: string;
+  maxRenderBytes?: number;
   timeoutMs?: number;
   approvalMode?: D5ApprovalMode;
   previewRoots?: readonly string[];
@@ -35,6 +37,7 @@ interface Tool {
     schema: JsonObject;
     render(args: unknown, value: unknown): { type: "text"; text: string }[];
   };
+  projectContent(exec: DshToolRunContext, result: { value?: unknown }): { type: "text"; text: string }[] | undefined;
   isConcurrencySafe(): boolean;
   execute(args: unknown, exec: DshToolRunContext): Promise<unknown>;
 }
@@ -141,7 +144,7 @@ function mountSkill(ctx: DshPluginContext, skillDir: string) {
 }
 
 export function apply(ctx: DshPluginContext, config: DshD5LiteConfig = {}): void {
-  validateD5Options(config.approvalMode, config.previewRoots);
+  validateD5Options(config.approvalMode, config.previewRoots, config.maxRenderBytes);
   const timeoutMs = config.timeoutMs === undefined ? 600_000 : config.timeoutMs;
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600_000) {
     throw new RangeError("timeoutMs must be an integer from 1 to 600000");
@@ -159,7 +162,7 @@ export function apply(ctx: DshPluginContext, config: DshD5LiteConfig = {}): void
   const pendingExecs = new Map<string, DshToolRunContext>();
   const inFlight = new Set<Promise<unknown>>();
   const ready = host.use(createD5LitePlugin({ client, workDir, skillDir, approvalMode: config.approvalMode,
-    previewRoots: config.previewRoots ?? [workDir, tmpdir(), process.cwd()] })).then(() => host.createPipeline({
+    maxRenderBytes: config.maxRenderBytes, previewRoots: config.previewRoots ?? [workDir, tmpdir(), process.cwd()] })).then(() => host.createPipeline({
     timeoutMs,
     async approve({ call }, reason) {
       try {
@@ -193,11 +196,23 @@ export function apply(ctx: DshPluginContext, config: DshD5LiteConfig = {}): void
   else ctx.on?.("dispose", dispose);
 
   for (const tool of Object.values(D5_TOOL_DESCRIPTORS)) {
+    // dsh snapshots values before rendering. Its execution-scoped projector runs
+    // once before post-execute policy, never on the policy's replacement value.
+    const originals = new WeakMap<DshToolRunContext, object>();
+    function render(args: unknown, value: unknown) {
+      const native = host.tools.find(candidate => candidate.name === tool.name);
+      return native?.output.render(args, value) ?? [{ type: "text" as const, text: renderD5ToolOutput(tool.name, value) }];
+    }
     ctx.tools.register({
       name: tool.name, description: tool.description, parameters: tool.parameters,
       output: {
         schema: { description: "Canonical JSON result returned by the D5 Lite CLI tool." },
-        render: (_, value) => [{ type: "text", text: renderD5ToolOutput(tool.name, value) }],
+        render,
+      },
+      projectContent(exec, result) {
+        const original = originals.get(exec);
+        originals.delete(exec);
+        if (original && isDeepStrictEqual(result.value, original)) return render(undefined, original);
       },
       isConcurrencySafe: () => tool.isConcurrencySafe,
       async execute(args, exec) {
@@ -212,6 +227,7 @@ export function apply(ctx: DshPluginContext, config: DshD5LiteConfig = {}): void
           const [result] = await pending;
           signal.throwIfAborted();
           if (!result.ok) throw Object.assign(new Error(result.error), { code: result.errorCode });
+          if (object(result.value)) originals.set(exec, result.value);
           return result.value;
         } catch (error) {
           signal.throwIfAborted();
@@ -226,7 +242,7 @@ export function apply(ctx: DshPluginContext, config: DshD5LiteConfig = {}): void
   ctx.systemPrompt.section({ name: "rigd:d5lite-workflow", order: 3150, interpolate: false,
     text: workflowProtocolText(skillDir, config.approvalMode) });
   if (config.registerSkills !== false && skillDir) mountSkill(ctx, resolve(skillDir));
-  ctx.logger?.info?.("rigd-d5lite: registered seven D5 Lite tools.");
+  ctx.logger?.info?.("rigd-d5lite: registered " + Object.keys(D5_TOOL_DESCRIPTORS).length + " D5 Lite tools.");
 }
 
 export default { name, inject, apply };

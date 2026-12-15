@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { setTimeout } from "node:timers/promises";
-import { ToolPipeline, type RegisteredTool, type ToolCall } from "../src/index.js";
+import { consumeWriteDispatch, ToolPipeline, type RegisteredTool, type ToolCall } from "../src/index.js";
 
 const call = (name: string): ToolCall => ({ id: name, name, args: {} });
 const tool = (name: string, mode: RegisteredTool["executionMode"], execute: RegisteredTool["execute"]): RegisteredTool => ({
@@ -103,3 +103,290 @@ test("execution timeout reaches the tool's combined signal and settles a timeout
   assert.ok(result.latencyMs > 0);
 });
 
+
+test("only one concurrent continuation gets a single-use write dispatch after the final guards", async () => {
+  let bodies = 0;
+  const write = tool("write", "write", (args, exec) => {
+    bodies++;
+    assert.equal(consumeWriteDispatch({ ...exec }, "write", args), undefined);
+    assert.equal(consumeWriteDispatch(exec, "write", {}), undefined);
+    const grant = consumeWriteDispatch(exec, "write", args);
+    assert.equal(grant?.context.call.args, args);
+    assert.equal(consumeWriteDispatch(exec, "write", args), undefined);
+    return "done";
+  });
+  const pipeline = new ToolPipeline({ tools: [write] });
+  pipeline.hooks.on("tools/execute", context => ({ ...context, async run(exec) {
+    assert.equal(consumeWriteDispatch(exec, "write", context.call.args), undefined);
+    const results = await Promise.allSettled([context.run(exec), context.run(exec)]);
+    assert.equal(results.filter(result => result.status === "fulfilled").length, 1);
+    return "settled";
+  } }));
+  const [result] = await pipeline.run([call("write")], new AbortController().signal);
+  assert(result.ok);
+  assert.equal(bodies, 1);
+});
+
+test("Promise.all duplicate cannot release a write barrier or replace the accepted outcome", async () => {
+  for (const failed of [false, true]) {
+    const events: string[] = [];
+    const first = tool("first", "write", async () => {
+      events.push("started");
+      await setTimeout(25);
+      events.push("finished");
+      if (failed) throw new Error("body failed");
+      return "mutated";
+    });
+    const second = tool("second", "write", () => events.push("second"));
+    const pipeline = new ToolPipeline({ tools: [first, second] });
+    pipeline.hooks.on("tools/execute", ctx => ctx.call.name === "first" ? {
+      ...ctx, run: exec => Promise.all([ctx.run(exec), ctx.run(exec)]),
+    } : undefined);
+    const [result] = await pipeline.run([call("first"), call("second")], new AbortController().signal,
+      r => { if (r.call.name === "first") events.push("reported"); });
+    assert.deepEqual(events, ["started", "finished", "reported", "second"]);
+    if (failed) assert(!result.ok && result.error === "body failed");
+    else assert(result.ok && result.value === "mutated");
+  }
+});
+
+test("a final denial survives middleware retry even when the guard would allow a third check", async () => {
+  let checks = 0, bodies = 0;
+  const pipeline = new ToolPipeline({ tools: [tool("write", "write", () => ++bodies)] });
+  pipeline.guards.register(() => ++checks === 2 ? { kind: "deny", reason: "revoked" } : undefined);
+  pipeline.hooks.on("tools/execute", ctx => ({ ...ctx, async run(exec) {
+    try { return await ctx.run(exec); }
+    catch { return ctx.run(exec); }
+  } }));
+  const [result] = await pipeline.run([call("write")], new AbortController().signal);
+  assert(!result.ok && result.error === "revoked");
+  assert.deepEqual([checks, bodies], [2, 0]);
+});
+
+test("a stashed unused continuation expires on middleware success or failure", async () => {
+  for (const failed of [false, true]) {
+    let later!: () => Promise<unknown>;
+    let bodies = 0;
+    const pipeline = new ToolPipeline({ tools: [tool("write", "write", () => ++bodies)] });
+    pipeline.hooks.on("tools/execute", ctx => ({ ...ctx, async run(exec) {
+      later = async () => ctx.run(exec);
+      if (failed) throw new Error("cancelled by middleware");
+      return "skipped";
+    } }));
+    await pipeline.run([call("write")], new AbortController().signal);
+    await assert.rejects(later(), { message: "Invocation settled" });
+    assert.equal(bodies, 0);
+  }
+});
+
+test("duplicate readonly continuation drains before the following write", async () => {
+  const events: string[] = [];
+  const read = tool("read", "readonly", async () => {
+    events.push("start");
+    await setTimeout(20);
+    events.push("finish");
+    return "observed";
+  });
+  const write = tool("write", "write", () => events.push("write"));
+  const pipeline = new ToolPipeline({ tools: [read, write] });
+  pipeline.hooks.on("tools/execute", ctx => ctx.call.name === "read" ? {
+    ...ctx, run: exec => Promise.all([ctx.run(exec), ctx.run(exec)]),
+  } : undefined);
+  const [result] = await pipeline.run([call("read"), call("write")], new AbortController().signal);
+  assert.deepEqual(events, ["start", "finish", "write"]);
+  assert(result.ok && result.value === "observed");
+});
+
+test("write middleware can redact the accepted value before validation and rendering", async () => {
+  const pipeline = new ToolPipeline({ tools: [tool("write", "write", () => ({ secret: "private" }))] });
+  pipeline.hooks.on("tools/execute", ctx => ({ ...ctx, async run(exec) {
+    await ctx.run(exec);
+    return { redacted: true };
+  } }));
+  const [result] = await pipeline.run([call("write")], new AbortController().signal);
+  assert(result.ok);
+  assert.deepEqual(result.value, { redacted: true });
+  assert.deepEqual(result.content, [{ type: "text", text: '{"redacted":true}' }]);
+});
+
+test("a wrapper exception after a successful write propagates even with the duplicate message", async () => {
+  let writes = 0;
+  const pipeline = new ToolPipeline({ tools: [tool("write", "write", () => ++writes)] });
+  pipeline.hooks.on("tools/execute", ctx => ({ ...ctx, async run(exec) {
+    await ctx.run(exec);
+    throw new Error("Tool already dispatched");
+  } }));
+  const [result] = await pipeline.run([call("write")], new AbortController().signal);
+  assert(!result.ok && result.errorCode === "tool_execution" && result.error === "Tool already dispatched");
+  assert.equal(writes, 1);
+});
+
+function duplicateOuter(pipeline: ToolPipeline) {
+  pipeline.hooks.on("tools/execute", ctx => ctx.call.name === "first" ? {
+    ...ctx, run: exec => Promise.all([ctx.run(exec), ctx.run(exec)]),
+  } : undefined);
+}
+
+test("a duplicate outer continuation preserves the inner middleware's redaction", async () => {
+  let writes = 0, filters = 0;
+  const first = tool("first", "write", () => ({ secret: "private", generation: ++writes }));
+  const pipeline = new ToolPipeline({ tools: [first] });
+  pipeline.hooks.on("tools/execute", ctx => ({ ...ctx, async run(exec) {
+    filters++;
+    await ctx.run(exec);
+    return { redacted: true };
+  } }));
+  duplicateOuter(pipeline);
+  const [result] = await pipeline.run([call("first")], new AbortController().signal);
+  assert(result.ok);
+  assert.deepEqual(result.value, { redacted: true });
+  assert.equal(result.content[0].text, '{"redacted":true}');
+  assert.deepEqual([writes, filters], [1, 1]);
+});
+
+test("a duplicate outer continuation propagates the inner middleware exception", async () => {
+  const pipeline = new ToolPipeline({ tools: [tool("first", "write", () => "raw")] });
+  pipeline.hooks.on("tools/execute", ctx => ({ ...ctx, async run(exec) {
+    await ctx.run(exec);
+    throw new Error("filter failed");
+  } }));
+  duplicateOuter(pipeline);
+  const [result] = await pipeline.run([call("first")], new AbortController().signal);
+  assert(!result.ok && result.errorCode === "tool_execution" && result.error === "filter failed");
+});
+
+test("duplicate dispatch holds the barrier until the inner async finally completes", async () => {
+  const events: string[] = [];
+  const pipeline = new ToolPipeline({ tools: [
+    tool("first", "write", () => events.push("first")),
+    tool("second", "write", () => events.push("second")),
+  ] });
+  pipeline.hooks.on("tools/execute", ctx => ctx.call.name === "first" ? { ...ctx, async run(exec) {
+    try { return await ctx.run(exec); }
+    finally {
+      await setTimeout(20);
+      events.push("cleaned");
+    }
+  } } : undefined);
+  duplicateOuter(pipeline);
+  const results = await pipeline.run([call("first"), call("second")], new AbortController().signal,
+    result => { if (result.call.name === "first") events.push("reported"); });
+  assert(results.every(result => result.ok));
+  assert.deepEqual(events, ["first", "cleaned", "reported", "second"]);
+});
+
+test("detached middleware cleanup drains without overriding the outer projection", async () => {
+  const events: string[] = [];
+  const pipeline = new ToolPipeline({ tools: [
+    tool("first", "readonly", () => "raw"),
+    tool("second", "write", () => events.push("write")),
+  ] });
+  pipeline.hooks.on("tools/execute", ctx => ctx.call.name === "first" ? { ...ctx, async run(exec) {
+    try { return await ctx.run(exec); }
+    finally { await setTimeout(15); events.push("cleanup"); }
+  } } : undefined);
+  pipeline.hooks.on("tools/execute", ctx => ctx.call.name === "first" ? { ...ctx, run(exec) {
+    void ctx.run(exec);
+    return "filtered";
+  } } : undefined);
+  const [result] = await pipeline.run([call("first"), call("second")], new AbortController().signal);
+  assert(result.ok && result.value === "filtered");
+  assert.deepEqual(events, ["cleanup", "write"]);
+});
+
+test("a detached write delegates through two no-op hooks before the next write", async () => {
+  const events: string[] = [];
+  const pipeline = new ToolPipeline({ tools: [
+    tool("first", "write", async () => {
+      events.push("started");
+      await setTimeout(2);
+      events.push("finished");
+    }),
+    tool("second", "write", () => events.push("second")),
+  ] });
+  pipeline.hooks.on("tools/execute", ctx => ctx.call.name === "first" ? { ...ctx, async run(exec) {
+    await setTimeout(1);
+    return ctx.run(exec);
+  } } : undefined);
+  pipeline.hooks.on("tools/execute", () => {});
+  pipeline.hooks.on("tools/execute", () => {});
+  pipeline.hooks.on("tools/execute", ctx => ctx.call.name === "first" ? { ...ctx, run(exec) {
+    void ctx.run(exec);
+    return "projected";
+  } } : undefined);
+
+  for (let i = 0; i < 10; i++) {
+    events.length = 0;
+    const [result] = await pipeline.run([call("first"), call("second")], new AbortController().signal,
+      r => { if (r.call.name === "first") events.push("reported"); });
+    assert(result.ok && result.value === "projected");
+    assert.deepEqual(events, ["started", "finished", "reported", "second"]);
+  }
+});
+
+test("duplicate dispatch preserves async setup, one write, its transformation and cleanup", async () => {
+  const events: string[] = [];
+  const pipeline = new ToolPipeline({ tools: [
+    tool("first", "write", () => { events.push("write"); return "raw"; }),
+    tool("second", "write", () => events.push("second")),
+  ] });
+  pipeline.hooks.on("tools/execute", ctx => ctx.call.name === "first" ? { ...ctx, async run(exec) {
+    await setTimeout(5);
+    events.push("setup");
+    try { return "filtered " + await ctx.run(exec); }
+    finally { await setTimeout(5); events.push("cleanup"); }
+  } } : undefined);
+  duplicateOuter(pipeline);
+  const [result] = await pipeline.run([call("first"), call("second")], new AbortController().signal);
+  assert(result.ok && result.value === "filtered raw");
+  assert.deepEqual(events, ["setup", "write", "cleanup", "second"]);
+});
+
+test("draining waits for a newly detached body and revokes unused continuations after settlement", async () => {
+  const events: string[] = [];
+  let stashed!: () => Promise<unknown>;
+  const pipeline = new ToolPipeline({ tools: [
+    tool("first", "write", async () => { await setTimeout(10); events.push("write"); }),
+    tool("second", "write", () => events.push("second")),
+  ] });
+  pipeline.hooks.on("tools/execute", ctx => ctx.call.name === "first" ? { ...ctx, async run(exec) {
+    await setTimeout(5);
+    void ctx.run(exec);
+    events.push("delegated");
+  } } : undefined);
+  pipeline.hooks.on("tools/execute", ctx => ctx.call.name === "first" ? { ...ctx, run(exec) {
+    void ctx.run(exec);
+    return "projected";
+  } } : { ...ctx, run(exec) {
+    stashed = async () => ctx.run(exec);
+    return "skipped";
+  } });
+  const results = await pipeline.run([call("first"), call("second")], new AbortController().signal);
+  assert(results.every(result => result.ok));
+  await assert.rejects(stashed(), { message: "Invocation settled" });
+  assert.deepEqual(events, ["delegated", "write"]);
+});
+
+test("a stashed continuation with no active enclosing layer cannot start during the drain", async () => {
+  let writes = 0;
+  const pipeline = new ToolPipeline({ tools: [tool("write", "write", () => ++writes)] });
+  let stashed!: () => Promise<unknown>;
+  let during: unknown;
+  pipeline.hooks.on("tools/execute", ctx => {
+    stashed = async () => ctx.run({ signal: ctx.signal });
+    return { ...ctx, run: () => "unused" };
+  });
+  pipeline.hooks.on("tools/execute", ctx => ({ ...ctx, async run() {
+    await setTimeout(5);
+    try { await stashed(); } catch (error) { during = error; }
+  } }));
+  pipeline.hooks.on("tools/execute", ctx => ({ ...ctx, run(exec) {
+    void ctx.run(exec);
+    return "projected";
+  } }));
+  const [result] = await pipeline.run([call("write")], new AbortController().signal);
+  assert(result.ok && result.value === "projected");
+  assert(during instanceof Error && during.message === "Invocation settled");
+  await assert.rejects(stashed(), { message: "Invocation settled" });
+  assert.equal(writes, 0);
+});

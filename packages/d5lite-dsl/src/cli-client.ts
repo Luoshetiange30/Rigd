@@ -117,6 +117,19 @@ export function buildExecutionArgs(o: ExecutionOptions) {
     ...flag("--details", o.details), ...host(o)];
 }
 
+class InvalidCliJsonError extends Error {
+  readonly stderr: string;
+  constructor(truncated: boolean, stderr: string, reason = "Invalid CLI JSON") {
+    const bytes = Buffer.from(stderr.slice(-513));
+    let start = Math.max(0, bytes.length - 512);
+    // Skip any leading continuation bytes at the truncation boundary.
+    while ((bytes[start] & 0xc0) === 0x80) start++;
+    const tail = bytes.toString("utf8", start);
+    super(reason + (truncated ? " (truncated)" : "") + (tail ? " - " + tail : ""));
+    this.stderr = tail;
+  }
+}
+
 export class D5LiteCliClient {
   constructor(private readonly options: D5CliOptions) {
     argument(options.cliPath);
@@ -134,8 +147,8 @@ export class D5LiteCliClient {
       { env, signal, timeoutMs: timeoutBudget(timeoutMs), maxOutputBytes: positive(maxOutputBytes) });
     signal?.throwIfAborted();
     let payload: unknown;
-    try { payload = JSON.parse(stdout); } catch { throw new Error("Invalid CLI JSON" + (truncated ? " (truncated)" : "")); }
-    if (!object(payload)) throw new Error("Expected CLI JSON object");
+    try { payload = JSON.parse(stdout); } catch { throw new InvalidCliJsonError(truncated, stderr); }
+    if (!object(payload)) throw new InvalidCliJsonError(truncated, stderr, "Expected CLI JSON object");
     const diagnostics = Array.isArray(payload.diagnostics) ? payload.diagnostics : [];
     const ok = !truncated && exitCode === 0 && payload.ok !== false && payload.valid !== false && payload.success !== false
       && !diagnostics.some(d => object(d) && d.severity === "error");
@@ -152,6 +165,12 @@ export class D5LiteCliClient {
   }
 
   async help(o: HelpOptions = {}, signal?: AbortSignal) {
+    await this.acquireHelp(signal);
+    try { return await this.lookupHelp(o, signal); }
+    finally { this.releaseHelp(); }
+  }
+
+  private lookupHelp(o: HelpOptions, signal?: AbortSignal) {
     if (o.search !== undefined) {
       if ([o.operation, o.topic, o.workflow, o.dev].some(value => value !== undefined)) {
         throw new Error("search accepts only an optional limit");
@@ -165,6 +184,62 @@ export class D5LiteCliClient {
     }
     return this.run([...option("--workflow", o.workflow), "help",
       ...(o.topic !== undefined ? [argument(o.topic)] : []), ...flag("--dev", o.dev)], signal);
+  }
+
+  private helpSlots = 4;
+  private readonly helpQueue = new Set<() => void>();
+
+  private async acquireHelp(signal?: AbortSignal) {
+    signal?.throwIfAborted();
+    if (this.helpSlots) {
+      this.helpSlots--;
+      return;
+    }
+    const { promise, resolve, reject } = Promise.withResolvers<void>();
+    const cancel = () => {
+      if (this.helpQueue.delete(resolve)) reject(signal?.reason);
+    };
+    this.helpQueue.add(resolve);
+    signal?.addEventListener("abort", cancel, { once: true });
+    try { await promise; }
+    finally { signal?.removeEventListener("abort", cancel); }
+  }
+
+  private releaseHelp() {
+    const next = this.helpQueue.values().next().value;
+    if (!next) this.helpSlots++;
+    else {
+      this.helpQueue.delete(next);
+      next();
+    }
+  }
+
+  async helpBatch({ operations, dev, ...other }: JsonObject, signal: AbortSignal) {
+    if (Object.keys(other).length || !Array.isArray(operations) || !operations.length || operations.length > 12) {
+      throw new Error("Expected 1-12 operations with optional dev only");
+    }
+    if (dev !== undefined && typeof dev !== "boolean") throw new Error("Expected boolean dev");
+    const names = [...new Set(Array.from(operations, argument))];
+    const results = new Array<[string, JsonObject]>(names.length);
+    const queue = names.entries();
+    const worker = async () => {
+      for (const [i, operation] of queue) {
+        try {
+          signal.throwIfAborted();
+          const result = await this.help({ operation, dev }, signal);
+          results[i] = [operation, result];
+        } catch (error) {
+          signal.throwIfAborted();
+          results[i] = [operation, { ok: false, diagnostics: [{ severity: "error", message: String(error) }],
+            ...(error instanceof InvalidCliJsonError && error.stderr ? { stderr: error.stderr } : {}) }];
+        }
+      }
+    };
+    // Drain in-flight children on cancellation before releasing the pipeline slot.
+    const settled = await Promise.allSettled(Array.from({ length: Math.min(4, names.length) }, worker));
+    signal.throwIfAborted();
+    for (const state of settled) if (state.status === "rejected") throw state.reason;
+    return deepFreeze(results);
   }
 
   private async compile(action: string, workflow: JsonObject, signal?: AbortSignal) {
