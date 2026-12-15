@@ -1,4 +1,7 @@
 - insert:
     - id: rigd-d5lite
       name: ./packages/d5lite-dsl/dist/src/dsh-plugin.js
-      config: {}
+      config:
+        # Set approvalMode: ask to restore interactive per-write approval prompts.
+        approvalMode: auto-planned
+        timeoutMs: 600000

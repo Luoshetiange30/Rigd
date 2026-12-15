@@ -175,3 +175,23 @@ test("CLI cap rejects malformed UTF-8 expansion, combined stream overflow and un
   }
   await assert.rejects(runD5Cli(process.execPath, ["bad\rarg"], options), /argument/);
 });
+
+test("execution gets a longer default and accepts ten-minute overrides", async t => {
+  const workDir = await mkdtemp(join(tmpdir(), "budget-"));
+  t.after(() => rm(workDir, { recursive: true }));
+  const budgets: number[] = [];
+  const client = new D5LiteCliClient({ cliPath: "mock", workDir, async runner(_, __, { timeoutMs }) {
+    budgets.push(timeoutMs);
+    return { exitCode: 0, stdout: "{}", stderr: "", truncated: false };
+  } });
+  await client.doctor();
+  await client.help();
+  await client.validateWorkflow({});
+  await client.planWorkflow({});
+  const options = { workflowFile: "workflow", receiptFile: "receipt" };
+  await client.executeWorkflow(options);
+  await client.resumeWorkflow(options);
+  await client.executeWorkflow({ ...options, timeoutMs: 600_000 });
+  await assert.rejects(client.resumeWorkflow({ ...options, timeoutMs: 600_001 }), /timeoutMs/);
+  assert.deepEqual(budgets, [30000, 30000, 30000, 30000, 180000, 180000, 600000]);
+});

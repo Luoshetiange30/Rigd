@@ -18,7 +18,7 @@ export type D5CliRunner = (cliPath: string, args: readonly string[], options: {
 
 export const runD5Cli: D5CliRunner = async (cliPath, args, options) => {
   const { signal, cwd, env } = options;
-  const timeout = positive(options.timeoutMs);
+  const timeout = timeoutBudget(options.timeoutMs);
   let remaining = positive(options.maxOutputBytes);
   signal?.throwIfAborted();
   if (args.some(arg => typeof arg !== "string" || /[\0\r\n]/.test(arg))) throw new Error("Invalid CLI argument");
@@ -101,7 +101,13 @@ function option(name: string, value: unknown, numeric = false) {
   return value === undefined ? [] : [name, numeric ? String(positive(value)) : argument(value)];
 }
 
+function timeoutBudget(ms: number) {
+  if (positive(ms) > 600_000) throw new RangeError("timeoutMs exceeds 600000");
+  return ms;
+}
+
 function host(o: HostOptions) {
+  if (o.timeoutMs !== undefined) timeoutBudget(o.timeoutMs);
   return [...option("--host-id", o.hostId), ...option("--host-pid", o.hostPid, true), ...option("--timeout-ms", o.timeoutMs, true)];
 }
 
@@ -119,13 +125,13 @@ export class D5LiteCliClient {
     this.options = Object.freeze({ ...options });
   }
 
-  private async run(args: string[], signal?: AbortSignal, timeoutMs = this.options.timeoutMs ?? 30000) {
+  private async run(args: string[], signal?: AbortSignal, timeoutMs = this.options.timeoutMs ?? 30_000) {
     signal?.throwIfAborted();
     const { cliPath, runner = runD5Cli, docsRoot, extraAllowlist, maxOutputBytes = 4 * 1024 * 1024 } = this.options;
     const env = scrubEnv(process.env, extraAllowlist);
     if (docsRoot) env.D5_LITE_DOCS_ROOT = docsRoot;
     const { stdout, stderr, exitCode, truncated } = await runner(cliPath, Object.freeze([...args, "--json"]),
-      { env, signal, timeoutMs: positive(timeoutMs), maxOutputBytes: positive(maxOutputBytes) });
+      { env, signal, timeoutMs: timeoutBudget(timeoutMs), maxOutputBytes: positive(maxOutputBytes) });
     signal?.throwIfAborted();
     let payload: unknown;
     try { payload = JSON.parse(stdout); } catch { throw new Error("Invalid CLI JSON" + (truncated ? " (truncated)" : "")); }
@@ -189,7 +195,8 @@ export class D5LiteCliClient {
   }
 
   private async apply(action: string, o: ExecutionOptions, signal?: AbortSignal) {
-    return this.run(["workflow", action, ...buildExecutionArgs(o)], signal, o.timeoutMs);
+    return this.run(["workflow", action, ...buildExecutionArgs(o)], signal,
+      o.timeoutMs ?? this.options.timeoutMs ?? 180_000);
   }
 
   executeWorkflow(options: ExecutionOptions, signal?: AbortSignal) { return this.apply("execute", options, signal); }

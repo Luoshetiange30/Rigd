@@ -1,13 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { homedir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join, resolve, sep } from "node:path";
 import { PluginHost } from "@rigd/smart-loop";
 import { parse } from "yaml";
 import { D5LiteCliClient } from "./cli-client.js";
-import { readCheckedFile } from "./files.js";
-import { object, type JsonObject } from "./internal.js";
+import { InconsistentReadError, readCheckedFile } from "./files.js";
+import { validateD5Options, object, type JsonObject } from "./internal.js";
 import { tryLocateD5LiteCli } from "./locator.js";
-import { createD5LitePlugin, D5_TOOL_DESCRIPTORS, renderD5ToolOutput, workflowProtocolText } from "./plugin.js";
+import { type D5ApprovalMode, createD5LitePlugin, D5_TOOL_DESCRIPTORS, renderD5ToolOutput, workflowProtocolText } from "./plugin.js";
 
 export const name = "rigd-d5lite";
 export const inject = ["tools", "systemPrompt"];
@@ -17,6 +17,8 @@ export interface DshD5LiteConfig {
   workDir?: string;
   skillDir?: string;
   timeoutMs?: number;
+  approvalMode?: D5ApprovalMode;
+  previewRoots?: readonly string[];
   registerSkills?: boolean;
   client?: D5LiteCliClient;
 }
@@ -78,20 +80,36 @@ function mountSkill(ctx: DshPluginContext, skillDir: string) {
   let warned = false;
   async function read(signal?: AbortSignal) {
     signal?.throwIfAborted();
+    let reading = true;
     try {
-      const text = (await readCheckedFile(locator, skillDir)).toString("utf8").replace(/^\uFEFF/, "");
+      const text = (await readCheckedFile(locator, skillDir, 256 * 1024)).toString("utf8").replace(/^\uFEFF/, "");
+      reading = false;
       signal?.throwIfAborted();
       const header = /^---[ \t]*\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/.exec(text);
-      if (!header) throw new Error("Missing skill frontmatter");
+      if (!header || Buffer.byteLength(header[0]) > 32 * 1024) throw new Error("Missing skill frontmatter");
       const metadata: unknown = parse(header[1]);
       if (!object(metadata) || typeof metadata.description !== "string" || !metadata.description.trim()) {
         throw new Error("Invalid skill description");
       }
-      return { description: metadata.description.trim(), content: text.slice(header[0].length).trim() };
-    } catch {
+      if (metadata.name !== undefined && metadata.name !== skillName) throw new Error("Invalid skill name");
+      for (const key of ["disableModelInvocation", "modelInvocable", "userInvocable"]) {
+        if (Object.hasOwn(metadata, key)) throw new Error("Unsupported legacy invocation flag");
+      }
+      for (const key of ["disable-model-invocation", "user-invocable"]) {
+        if (metadata[key] !== undefined && typeof metadata[key] !== "boolean") throw new Error("Invalid invocation flag");
+      }
+      return {
+        invocation: { modelInvocable: metadata["disable-model-invocation"] !== true,
+          userInvocable: metadata["user-invocable"] !== false },
+        description: metadata.description.trim(), content: text.slice(header[0].length).trim(),
+      };
+    } catch (error) {
       signal?.throwIfAborted();
       if (!warned) ctx.logger?.warn("rigd-d5lite: d5lite-ops-author SKILL.md is missing, unsafe or invalid.");
       warned = true;
+      // YAML validation failures are definitive. Filesystem errors may clear on retry.
+      const code = reading && (error as NodeJS.ErrnoException).code;
+      return error instanceof InconsistentReadError || (code && code !== "ENOENT") ? null : undefined;
     }
   }
   function register(skills: Skills) {
@@ -100,11 +118,11 @@ function mountSkill(ctx: DshPluginContext, skillDir: string) {
       async list({ signal } = {}) {
         const skill = await read(signal);
         const candidates: Candidate[] = skill ? [{
-          name: skillName, description: skill.description, invocation: { modelInvocable: true, userInvocable: true },
+          name: skillName, description: skill.description, invocation: skill.invocation,
           provider: name, source: "bundled", rank: 600, resourceBase: { kind: "directory", path: skillDir.split(sep).join("/") },
           locator,
         }] : [];
-        return { candidates, complete: true };
+        return { candidates, complete: skill !== null };
       },
       async get(candidate, { signal } = {}) {
         const skill = await read(signal);
@@ -117,12 +135,17 @@ function mountSkill(ctx: DshPluginContext, skillDir: string) {
       },
     }));
   }
+  if (ctx.inject) return ctx.inject(["skills"], scoped => register(scoped.skills));
   const skills = optionalService(ctx, "skills");
   if (skills) register(skills);
-  else ctx.inject?.(["skills"], scoped => register(scoped.skills));
 }
 
 export function apply(ctx: DshPluginContext, config: DshD5LiteConfig = {}): void {
+  validateD5Options(config.approvalMode, config.previewRoots);
+  const timeoutMs = config.timeoutMs === undefined ? 600_000 : config.timeoutMs;
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 600_000) {
+    throw new RangeError("timeoutMs must be an integer from 1 to 600000");
+  }
   const located = config.client ? undefined : tryLocateD5LiteCli({ cliPath: config.cliPath, skillDir: config.skillDir });
   const workDir = config.workDir ?? join(homedir(), ".rigd", "d5lite-dsh");
   const client = config.client ?? (located && new D5LiteCliClient({ ...located, workDir }));
@@ -135,8 +158,9 @@ export function apply(ctx: DshPluginContext, config: DshD5LiteConfig = {}): void
   const lifetime = new AbortController();
   const pendingExecs = new Map<string, DshToolRunContext>();
   const inFlight = new Set<Promise<unknown>>();
-  const ready = host.use(createD5LitePlugin({ client, workDir, skillDir })).then(() => host.createPipeline({
-    timeoutMs: config.timeoutMs ?? 120_000,
+  const ready = host.use(createD5LitePlugin({ client, workDir, skillDir, approvalMode: config.approvalMode,
+    previewRoots: config.previewRoots ?? [workDir, tmpdir(), process.cwd()] })).then(() => host.createPipeline({
+    timeoutMs,
     async approve({ call }, reason) {
       try {
         const exec = pendingExecs.get(call.id);
@@ -161,7 +185,7 @@ export function apply(ctx: DshPluginContext, config: DshD5LiteConfig = {}): void
   }
 
   async function dispose() {
-    lifetime.abort(new Error("rigd-d5lite disposed"));
+    lifetime.abort(Object.assign(new Error("rigd-d5lite disposed"), { code: "aborted" }));
     await Promise.allSettled([ready, ...inFlight]);
     await host.disposeAll();
   }
@@ -175,19 +199,23 @@ export function apply(ctx: DshPluginContext, config: DshD5LiteConfig = {}): void
         schema: { description: "Canonical JSON result returned by the D5 Lite CLI tool." },
         render: (_, value) => [{ type: "text", text: renderD5ToolOutput(tool.name, value) }],
       },
-      isConcurrencySafe: () => tool.executionMode === "readonly",
+      isConcurrencySafe: () => tool.isConcurrencySafe,
       async execute(args, exec) {
         const signal = exec.signal ? AbortSignal.any([lifetime.signal, exec.signal]) : lifetime.signal;
         const pipeline = await ensureReady(signal);
         signal.throwIfAborted();
         const id = randomUUID();
-        pendingExecs.set(id, exec);
+        pendingExecs.set(id, { ...exec, signal });
         const pending = pipeline.run([{ id, name: tool.name, args }], signal);
         inFlight.add(pending);
         try {
           const [result] = await pending;
+          signal.throwIfAborted();
           if (!result.ok) throw Object.assign(new Error(result.error), { code: result.errorCode });
           return result.value;
+        } catch (error) {
+          signal.throwIfAborted();
+          throw error;
         } finally {
           pendingExecs.delete(id);
           inFlight.delete(pending);
@@ -196,9 +224,9 @@ export function apply(ctx: DshPluginContext, config: DshD5LiteConfig = {}): void
     });
   }
   ctx.systemPrompt.section({ name: "rigd:d5lite-workflow", order: 3150, interpolate: false,
-    text: workflowProtocolText(skillDir) });
+    text: workflowProtocolText(skillDir, config.approvalMode) });
   if (config.registerSkills !== false && skillDir) mountSkill(ctx, resolve(skillDir));
-  ctx.logger?.info?.("rigd-d5lite: registered six D5 Lite tools.");
+  ctx.logger?.info?.("rigd-d5lite: registered seven D5 Lite tools.");
 }
 
 export default { name, inject, apply };
