@@ -1,0 +1,171 @@
+{
+  "benchmark": "d5lite-3d-workflow-t1-t3",
+  "date": "2026-12-15",
+  "rigdCommit": "77ebdd4",
+  "rigdPr": 7,
+  "model": "gpt-6.3-astra",
+  "pricingPerMillionUsd": {
+    "uncachedInput": 2.5,
+    "cacheWrite": 2.5,
+    "cachedInput": 0.25,
+    "output": 10.0
+  },
+  "runs": 1,
+  "totals": {
+    "codex": {
+      "wallSec": 3951.24,
+      "activeSec": 3951.24,
+      "approvalWaitSec": 0,
+      "interruptions": 11,
+      "steps": 334,
+      "toolCalls": 318,
+      "promptTokens": 36332836,
+      "cacheHitRatePct": 98.71,
+      "outputTokens": 120790,
+      "compactions": 0,
+      "estimatedCostUsd": 11.3453,
+      "visualRubricAvg": 4.0
+    },
+    "rigdV3": {
+      "wallSec": 1852.21,
+      "activeSec": 1849.73,
+      "approvalWaitSec": 2.48,
+      "interruptions": 1,
+      "steps": 262,
+      "toolCalls": 373,
+      "promptTokens": 26205590,
+      "cacheHitRatePct": 98.38,
+      "outputTokens": 61309,
+      "compactions": 0,
+      "spills": 43,
+      "applyCalls": 133,
+      "batchHelpCalls": 41,
+      "estimatedCostUsd": 8.1183,
+      "visualRubricAvg": 4.73
+    }
+  },
+  "deltaV3VsCodex": {
+    "costPct": -28.44,
+    "wallTimePct": -53.12,
+    "speedupFactor": 2.13,
+    "stepsPct": -21.56,
+    "promptTokensPct": -27.87,
+    "outputTokensPct": -49.24,
+    "interruptionsPct": -90.91,
+    "visualRubricDelta": 0.73
+  },
+  "tasks": [
+    {
+      "id": "T1",
+      "name": "主视角对齐",
+      "codex": {
+        "wallSec": 530.11,
+        "steps": 59,
+        "toolCalls": 56,
+        "promptTokens": 4429822,
+        "cacheHitRatePct": 97.41,
+        "outputTokens": 19760,
+        "estimatedCostUsd": 1.563,
+        "visualRubric": 3.9
+      },
+      "rigdV3": {
+        "wallSec": 232.9,
+        "steps": 43,
+        "toolCalls": 75,
+        "promptTokens": 2663019,
+        "cacheHitRatePct": 96.72,
+        "outputTokens": 9450,
+        "compactions": 0,
+        "spills": 7,
+        "estimatedCostUsd": 0.9566,
+        "visualRubric": 4.7
+      }
+    },
+    {
+      "id": "T2",
+      "name": "晴朗上午光影材质",
+      "codex": {
+        "wallSec": 1149.41,
+        "steps": 84,
+        "toolCalls": 78,
+        "promptTokens": 6968635,
+        "cacheHitRatePct": 98.23,
+        "outputTokens": 28777,
+        "estimatedCostUsd": 2.3077,
+        "visualRubric": 4.1
+      },
+      "rigdV3": {
+        "wallSec": 675.82,
+        "steps": 129,
+        "toolCalls": 154,
+        "promptTokens": 13955928,
+        "cacheHitRatePct": 98.78,
+        "outputTokens": 22900,
+        "compactions": 0,
+        "spills": 17,
+        "estimatedCostUsd": 4.1013,
+        "visualRubric": 4.7
+      }
+    },
+    {
+      "id": "T3",
+      "name": "广场配景与成图收尾",
+      "codex": {
+        "wallSec": 2271.72,
+        "steps": 191,
+        "toolCalls": 184,
+        "promptTokens": 24934379,
+        "cacheHitRatePct": 99.08,
+        "outputTokens": 72253,
+        "estimatedCostUsd": 7.4746,
+        "visualRubric": 4.0
+      },
+      "rigdV3": {
+        "wallSec": 943.49,
+        "activeSec": 941.01,
+        "steps": 90,
+        "toolCalls": 144,
+        "promptTokens": 9586643,
+        "cacheHitRatePct": 98.27,
+        "outputTokens": 28959,
+        "compactions": 0,
+        "spills": 19,
+        "estimatedCostUsd": 3.0605,
+        "visualRubric": 4.8
+      }
+    }
+  ],
+  "evolution": [
+    {
+      "version": "rigd-v1",
+      "commit": "ef5b8b1",
+      "pr": 5,
+      "wallSec": 5070.51,
+      "estimatedCostUsd": 18.1998,
+      "interruptions": 63,
+      "cacheHitRatePct": 97.0
+    },
+    {
+      "version": "rigd-v2",
+      "commit": "0457efb",
+      "pr": 6,
+      "wallSec": 1739.45,
+      "estimatedCostUsd": 14.1881,
+      "interruptions": 1,
+      "compactions": 48,
+      "cacheHitRatePct": 96.0,
+      "visualRubricAvg": 4.43
+    },
+    {
+      "version": "rigd-v3",
+      "commit": "77ebdd4",
+      "pr": 7,
+      "wallSec": 1852.21,
+      "estimatedCostUsd": 8.1183,
+      "interruptions": 1,
+      "compactions": 0,
+      "cacheHitRatePct": 98.38,
+      "visualRubricAvg": 4.73
+    }
+  ]
+}
