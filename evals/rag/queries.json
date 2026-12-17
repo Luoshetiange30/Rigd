@@ -1,0 +1,20 @@
+[
+  {"query":"PluginHost 注册插件并清理资源","expectedPaths":["packages/smart-loop/src/plugin.ts"],"expectedSymbols":["PluginHost"]},
+  {"query":"ProviderRouter","expectedPaths":["packages/smart-loop/src/providers/router.ts"],"expectedSymbols":["ProviderRouter"]},
+  {"query":"createLoadSkillTool","expectedPaths":["packages/smart-loop/src/skills.ts"],"expectedSymbols":["createLoadSkillTool"]},
+  {"query":"JsonlTracer","expectedPaths":["packages/smart-loop/src/tracer.ts"],"expectedSymbols":["JsonlTracer"]},
+  {"query":"MonotonicGuardRegistry","expectedPaths":["packages/smart-loop/src/waterfall.ts"],"expectedSymbols":["MonotonicGuardRegistry"]},
+  {"query":"createVlmSelfCheckPlugin","expectedPaths":["packages/d5lite-dsl/src/vlm-check.ts"],"expectedSymbols":["createVlmSelfCheckPlugin"]},
+  {"query":"buildExecutionArgs","expectedPaths":["packages/d5lite-dsl/src/cli-client.ts"],"expectedSymbols":["buildExecutionArgs"]},
+  {"query":"tryLocateD5LiteCli","expectedPaths":["packages/d5lite-dsl/src/locator.ts"],"expectedSymbols":["tryLocateD5LiteCli"]},
+  {"query":"研发工作流如何使用 SQLite Checkpointer 持久化与人工门禁？","expectedPaths":["docs/ARCHITECTURE.md"]},
+  {"query":"微观自研 Loop 与宏观 LangGraph 状态机如何分工？","expectedPaths":["docs/ARCHITECTURE.md"]},
+  {"query":"SketchUp 事务回滚和 Undo Operation 有什么关系？","expectedPaths":["docs/ARCHITECTURE.md"]},
+  {"query":"快慢模型分级路由怎样优化成本？","expectedPaths":["docs/ARCHITECTURE.md"]},
+  {"query":"何时降级至 GUI 盲区的 Computer Use 兜底？","expectedPaths":["docs/ARCHITECTURE.md"]},
+  {"query":"路线图中的 RAG 消融对比有哪些评测指标？","expectedPaths":["docs/ROADMAP.md"]},
+  {"query":"timeoutMs exceeds 600000 CLI timeout","expectedPaths":["packages/d5lite-dsl/src/cli-client.ts"]},
+  {"query":"Invalid tool concurrency maxConcurrency","expectedPaths":["packages/smart-loop/src/tool-pipeline.ts"]},
+  {"query":"src/plugin.ts:89 Plugin disposed onDispose","expectedPaths":["packages/smart-loop/src/plugin.ts"]},
+  {"query":"D5 预览图如何 downsampleRgb maxWidth?","expectedPaths":["packages/d5lite-dsl/src/png.ts"],"expectedSymbols":["downsampleRgb"]}
+]
