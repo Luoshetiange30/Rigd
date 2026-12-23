@@ -14,6 +14,7 @@
     "packages/*"
   ],
   "scripts": {
+    "eval:workflow": "npm --workspace packages/dev-workflow run eval:workflow",
     "build": "npm --workspace packages/smart-loop run build && npm --workspace packages/d5lite-dsl run build && npm --workspace packages/knowledge-rag run build && npm --workspace packages/dev-workflow run build",
     "dsh:web": "npm run build && npx.cmd @deepseek-ai/dsh@0.2.2-rc.5 web --patch ./rigd-dsh.yml --no-open",
     "dsh:version": "npx.cmd @deepseek-ai/dsh@0.2.2-rc.5 --version"

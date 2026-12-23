@@ -71,6 +71,20 @@ test("linked checkout lifecycle, dirty diff and strict cleanup flags", async t =
   assert.equal(git("status", "--porcelain"), "");
 });
 
+test("NUL status preserves both rename endpoints and literal package names", async t => {
+  const { options, manager } = fixture(t);
+  const lease = await manager.create(options);
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: lease.path });
+  const old = "packages/ui#1/a b.ts", next = "packages/ui#2/a b.ts";
+  for (const name of ["ui#1", "ui#2"]) mkdirSync(join(lease.path, "packages", name), { recursive: true });
+  // Both paths are new relative to the lease, so the diff alone omits the source.
+  writeFileSync(join(lease.path, old), "test");
+  git("add", ".");
+  git("-c", "user.name=Test", "-c", "user.email=t@example.invalid", "commit", "-qm", "add source");
+  git("mv", old, next);
+  assert.deepEqual((await manager.diffSummary(lease)).changedFiles.sort(), [old, next]);
+});
+
 test("forged lease cannot authorize cleanup of an independently registered checkout", async t => {
   const { dir, repoRoot, options, git, manager } = fixture(t);
   const lease = await manager.create(options);

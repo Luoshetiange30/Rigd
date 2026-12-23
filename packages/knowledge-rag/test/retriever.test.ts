@@ -32,6 +32,17 @@ test("RRF combines opposite rankings with deterministic ID ties and literal pref
   assert.deepEqual(await r.search("alpha", { pathPrefix: "%" }), []);
 });
 
+test("preceding source lines skip blanks and overlapping duplicates within one file", async t => {
+  const { root, store, write } = fixture(t);
+  write("guide.md", "aaa\nbbb\nccc\n\nddd\neee");
+  write("other.md", "xxx\nyyy");
+  await store.indexDirectory(root, { maxChunkChars: 8, overlapLines: 1 });
+  assert.deepEqual(store.precedingLines("guide.md", 1, 2), []);
+  assert.deepEqual(store.precedingLines("guide.md", 6, 3), ["bbb", "ccc", "ddd"]);
+  assert.deepEqual(store.precedingLines("guide.md", 3, 1), ["bbb"]);
+  assert.deepEqual(store.precedingLines("missing.md", 6, 2), []);
+});
+
 test("reranking, citation-aware truncation, validation and abort", async t => {
   const { store, root, write } = fixture(t);
   write("a.ts", "export function needle() {\n  // " + "资料".repeat(100) + "\n}");

@@ -1,3 +1,5 @@
+import type { TriageDecision } from "./triage.js";
+import type { InjectionMatch } from "./security.js";
 import { Annotation } from "@langchain/langgraph";
 import type { WorktreeLease } from "./worktree.js";
 
@@ -20,12 +22,34 @@ export interface ReviewDecision {
   action?: "revise" | "abort";
   reviewer?: string;
 }
-export type WorkflowStatus = "running" | "awaiting_review" | "approved" | "rejected" | "failed_max_retries";
+export interface TriageDiscussionRequest {
+  kind: "triage_discussion";
+  task: string;
+  decision: TriageDecision;
+  proposedSpec?: SpecContract;
+  citations: string[];
+}
+export interface TriageResolution {
+  proceed: boolean;
+  clarification?: string;
+  approvedSpec?: SpecContract;
+  reviewer?: string;
+}
+
+export type WorkflowStatus = "awaiting_triage" | "blocked" | "running" | "awaiting_review" | "approved" | "rejected" | "failed_max_retries";
 
 const append = () => Annotation<string[]>({
   reducer: (prev, next) => prev.concat(next), default: () => []
 });
 export const DevWorkflowAnnotation = Annotation.Root({
+  triageEnabled: Annotation<boolean>(),
+  triageResolved: Annotation<boolean>(),
+  proposedSpec: Annotation<SpecContract | null>(),
+  triageDecision: Annotation<TriageDecision | null>(),
+  triageClarification: Annotation<string | null>(),
+  untrustedInjectionDetected: Annotation<boolean>(),
+  contextFindings: Annotation<InjectionMatch[]>(),
+  scopeDriftReasons: Annotation<string[]>(),
   task: Annotation<string>(),
   maxRetries: Annotation<number>(),
   maxReviewCycles: Annotation<number>(),
@@ -48,7 +72,8 @@ export type DevWorkflowState = typeof DevWorkflowAnnotation.State;
 export type ReviewRequest = Pick<DevWorkflowState, "task" | "spec" | "diffSummary" | "qaReport" |
   "citations" | "attempt" | "reviewCycle"> & {
   kind: "human_review";
-  escalation: "max_retries_exceeded" | null;
+  securityWarning?: string;
+  escalation: "max_retries_exceeded" | "scope_drift" | null;
 };
 export interface GraphTraceEvent {
   type: "graph/node_start" | "graph/node_end" | "graph/route" | "graph/interrupt" | "graph/resume";
