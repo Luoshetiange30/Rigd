@@ -209,6 +209,25 @@ export class KnowledgeStore {
     return stats;
   }
 
+  /** Read nearby indexed source lines without changing search rankings or token budgets. */
+  precedingLines(filePath: string, beforeLine: number, limit: number): string[] {
+    positive(limit, "limit");
+    const rows = this.db.prepare(`SELECT line_start, content FROM chunks
+      WHERE file_path = ? AND line_start < ? ORDER BY line_start DESC, line_end DESC`);
+    const lines: string[] = [];
+    for (const row of rows.iterate(filePath, beforeLine)) {
+      const start = Number(row.line_start);
+      const content = String(row.content).split("\n");
+      // Overlapping chunks can repeat lines already read from a later chunk.
+      for (let i = Math.min(content.length, beforeLine - start) - 1; i >= 0; i--) {
+        if (content[i].trim()) lines.push(content[i]);
+        if (lines.length === limit) return lines.reverse();
+      }
+      beforeLine = start;
+    }
+    return lines.reverse();
+  }
+
   candidates(query: string | null, vector: Float32Array | null, limit: number, prefix: string) {
     // Keep both rankings on one snapshot even when another connection rebuilds the index.
     const path = relativePrefix(prefix);

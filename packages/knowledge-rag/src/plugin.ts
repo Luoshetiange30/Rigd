@@ -12,8 +12,9 @@ const properties = {
 };
 
 export function createKnowledgeRagPlugin({ retriever, store = retriever.store, ownsStore = false,
-  toolName = "search_knowledge" }: {
-    retriever: HybridRetriever; store?: KnowledgeStore; ownsStore?: boolean; toolName?: string;
+  toolName = "search_knowledge", render = renderHits }: {
+    retriever: Pick<HybridRetriever, "store" | "search">; store?: KnowledgeStore; ownsStore?: boolean; toolName?: string;
+    render?: typeof renderHits;
   }): RigdPlugin {
   if (ownsStore && store !== retriever.store) throw new Error("Owned store must match retriever.store");
   return {
@@ -52,7 +53,7 @@ export function createKnowledgeRagPlugin({ retriever, store = retriever.store, o
           render(args, hits) {
             const fallback = "No matching sources.";
             const fits = estimate(fallback) <= (args.maxContextTokens ?? 2000);
-            return [{ type: "text", text: hits.length ? renderHits(hits) : fits ? fallback : "" }];
+            return [{ type: "text", text: hits.length ? render(hits) : fits ? fallback : "" }];
           }
         }
       });

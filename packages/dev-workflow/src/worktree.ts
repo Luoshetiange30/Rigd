@@ -160,9 +160,19 @@ export class WorktreeManager {
     const git = (...args: string[]) => this.git(lease.path, signal, ...args);
     const statusPorcelain = await git("status", "--porcelain=v1", "--untracked-files=all");
     const diffStat = await git("diff", "--stat", lease.headSha, "--");
-    const tracked = await git("diff", "--name-only", "-z", lease.headSha, "--");
-    const untracked = await git("ls-files", "--others", "--exclude-standard", "-z");
-    return { statusPorcelain, diffStat, changedFiles: [...new Set((tracked + untracked).split("\0").filter(Boolean))] };
+    // Include committed changes since the lease was created. Disable rename
+    // folding so both endpoints are present even after a commit.
+    const tracked = await git("diff", "--no-renames", "--name-only", "-z", lease.headSha, "--");
+    const changed = new Set(tracked.split("\0").filter(Boolean));
+    const status = await git("status", "--porcelain=v1", "-z", "--untracked-files=all");
+    const records = status.split("\0");
+    for (let i = 0; i < records.length - 1; i++) {
+      const record = records[i];
+      changed.add(record.slice(3));
+      // In -z mode the destination comes first, then the unprefixed source.
+      if (/[RC]/.test(record.slice(0, 2))) changed.add(records[++i]);
+    }
+    return { statusPorcelain, diffStat, changedFiles: [...changed] };
   }
 
   async remove(lease: WorktreeLease, options: { force?: boolean; deleteBranch?: boolean; signal?: AbortSignal } = {}) {
